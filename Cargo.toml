@@ -1,0 +1,16 @@
+[package]
+name = "gemini-local-bridge"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-tunnel pure-Rust local bridge between macOS Gemini.app, Antigravity, and local Shell with Approval & Auto modes"
+
+[dependencies]
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+shlex = "1.3"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "process", "sync", "time", "io-util", "io-std", "net", "signal"] }
+uuid = { version = "1.12", features = ["v4"] }
