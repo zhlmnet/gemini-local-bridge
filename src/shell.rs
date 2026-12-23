@@ -94,11 +94,29 @@ impl ShellManager {
         let source_str = source.into();
         let cwd_str = cwd.display().to_string();
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-        let mut cmd = Command::new(&shell);
-        cmd.arg("-lc")
-            .arg(&command)
-            .current_dir(&cwd)
+        #[cfg(unix)]
+        let mut cmd = {
+            let shell = std::env::var("SHELL")
+                .ok()
+                .filter(|s| !s.trim().is_empty() && std::path::Path::new(s).exists())
+                .or_else(|| {
+                    ["/bin/zsh", "/bin/bash", "/bin/sh"]
+                        .into_iter()
+                        .find(|p| std::path::Path::new(p).exists())
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "/bin/sh".to_string());
+            let mut c = Command::new(&shell);
+            c.arg("-lc").arg(&command);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", &command]);
+            c
+        };
+        cmd.current_dir(&cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null());
@@ -264,6 +282,13 @@ impl ShellManager {
             unsafe {
                 libc::killpg(pgid, libc::SIGKILL);
             }
+        }
+        #[cfg(windows)]
+        if let Some(p) = pid {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &p.to_string()])
+                .output()
+                .await;
         }
 
         let snap = job_arc.lock().await.snapshot(8000);

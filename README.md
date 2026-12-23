@@ -2,7 +2,7 @@
 
 一个**单二进制、纯 Rust** 实现的本地 MCP 服务与调度控制面，用于在 **本地 Antigravity**、**macOS `Gemini.app` / Gemini 网页版** 与 **本机 Shell / 文件系统** 之间建立高安全、低延迟的自动化协作闭环。
 
-- **零 Python / 零 Node.js 依赖**：编译后仅单个原生 Rust 可执行文件，毫秒级启动。
+- **零 Python / 零 Node.js 依赖**：编译后仅单个原生 Rust 可执行文件，支持 **Windows / macOS / Linux**，毫秒级启动。
 - **双模式可选（实时热切换）**：支持 **审批模式（`approval`）** 与 **全自动模式（`auto`）**；高危破坏性命令（`rm -rf`、`sudo`、`dd`、`mkfs`、`git push --force`、`curl | sh` 等）始终强制拦截审批。
 - **双端口强隔离安全边界**：
   - **MCP 端口（默认 `127.0.0.1:47645`）**：仅暴露 `/healthz` 与受 256-bit Secret-URL 保护的 Streamable HTTP MCP 端点 `/mcp/<secret>`（错误密钥返回 HTTP 401）。
@@ -15,6 +15,14 @@
   - 新任务自动在 `Gemini.app` 中 `Cmd+N` 开新对话、弹出模型建议通知并自动发送；
   - 老任务按 `task_id` / 关键词匹配续跑；
   - `Gemini.app` 完成后直接调用 MCP 工具 `report_done` 唤醒后台 `wait-task`，并自动统计 **Antigravity 与 `Gemini.app` 的估算 Token 数量与占比**。
+
+---
+
+## 一键交给本地 Agent 自动安装（Windows / macOS / Linux）
+
+直接把下面这段话粘贴给你的本地 AI Agent（Antigravity / Claude Code / Codex / Cursor / Gemini CLI 等），它会按 [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md) 自动完成跨平台环境检查、编译、隧道启动、端到端健康校验与 MCP 配对指引：
+
+> 请帮我安装并配置 `https://github.com/zhlmnet/gemini-local-bridge`，严格遵循仓库内 `docs/AGENT_INSTALL.md` 的步骤（自动适配我当前的 Windows / macOS / Linux 平台）。请检查并安装 Rust 与 `cloudflared`，执行 `cargo test && cargo build --release`，添加我指定的工作区目录，启动 `tunnel` 服务并验证 `/healthz`（200）、错误密钥 `/mcp/wrong`（401）以及有效 `initialize` 请求（200）。最后把生成的 `/mcp/<secret>` 地址和本地控制面板地址发给我，由我本人完成 Gemini 客户端配对与系统权限授权。
 
 ---
 
@@ -127,6 +135,7 @@ gemini-local-bridge tasks
 
 ## 延伸文档
 
+- **Agent 自动化安装与操作手册（含 Windows / macOS / Linux）**：[docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md)
 - 架构设计、与 `Gemini-Bridge` 对比、安全合规分析与实测记录：[docs/ARCHITECTURE_AND_WORKFLOW.md](docs/ARCHITECTURE_AND_WORKFLOW.md)
 - Antigravity 全局规则模板：[docs/antigravity-rule.example.md](docs/antigravity-rule.example.md)
 

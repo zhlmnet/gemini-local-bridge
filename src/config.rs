@@ -86,6 +86,7 @@ impl Default for BridgeConfig {
 
 pub fn dirs_home() -> PathBuf {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }

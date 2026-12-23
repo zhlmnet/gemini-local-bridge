@@ -311,10 +311,53 @@ pub async fn dispatch_to_gemini_app(
         }))
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let keys = match (new_chat, auto_send) {
+            (true, true) => "^n{SLEEP}^v{ENTER}",
+            (true, false) => "^n{SLEEP}^v",
+            (false, true) => "^v{ENTER}",
+            (false, false) => "^v",
+        };
+        let ps_script = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             if ($ws.AppActivate('Gemini')) {{ \
+               Start-Sleep -Milliseconds 350; \
+               if ('{keys}' -like '^n*') {{ $ws.SendKeys('^n'); Start-Sleep -Milliseconds 450 }}; \
+               $ws.SendKeys('^v'); \
+               if ('{keys}' -like '*{{ENTER}}') {{ Start-Sleep -Milliseconds 350; $ws.SendKeys('{{ENTER}}') }}; \
+               Write-Output 'OK' \
+             }} else {{ Write-Output 'NOT_FOUND' }}"
+        );
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .output()
+            .await
+            .map_err(|e| format!("Failed to invoke PowerShell: {}", e))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let pasted = stdout.contains("OK");
+        append_audit(
+            "dispatch_gemini_app",
+            &json!({ "platform": "windows", "new_chat": new_chat, "auto_send": auto_send, "pasted": pasted }),
+        );
+        Ok(json!({
+            "ok": pasted,
+            "copied_to_clipboard": true,
+            "pasted": pasted,
+            "new_chat": new_chat,
+            "auto_send": auto_send,
+            "note": if pasted { "Dispatched to Gemini window on Windows." } else { "Prompt copied to clipboard. Open Gemini desktop/web window and press Ctrl+V." }
+        }))
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let _ = (new_chat, auto_send);
-        Err("Gemini.app desktop dispatch is only supported on macOS".into())
+        Ok(json!({
+            "ok": false,
+            "copied_to_clipboard": true,
+            "note": "Prompt copied to clipboard. Switch to Gemini and paste manually on Linux."
+        }))
     }
 }
 
@@ -607,25 +650,53 @@ pub fn spawn_clipboard_watcher(state: Arc<AppState>) {
 }
 
 pub async fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
     let mut child = Command::new("pbcopy")
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Failed to spawn pbcopy: {}", e))?;
+    #[cfg(target_os = "windows")]
+    let mut child = Command::new("cmd")
+        .args(["/C", "clip"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn clip: {}", e))?;
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let mut child = Command::new("sh")
+        .args(["-c", "if command -v wl-copy >/dev/null 2>&1; then wl-copy; else xclip -selection clipboard; fi"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn clipboard helper: {}", e))?;
+
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(text.as_bytes())
             .await
-            .map_err(|e| format!("Failed to write pbcopy: {}", e))?;
+            .map_err(|e| format!("Failed to write clipboard: {}", e))?;
     }
     let _ = child.wait().await;
     Ok(())
 }
 
 pub async fn read_clipboard() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
     let out = Command::new("pbpaste")
         .output()
         .await
         .map_err(|e| format!("Failed to run pbpaste: {}", e))?;
+    #[cfg(target_os = "windows")]
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run Get-Clipboard: {}", e))?;
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let out = Command::new("sh")
+        .args(["-c", "if command -v wl-paste >/dev/null 2>&1; then wl-paste; else xclip -o -selection clipboard; fi"])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to read clipboard: {}", e))?;
+
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
