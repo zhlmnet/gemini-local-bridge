@@ -74,6 +74,23 @@ cargo build --release
 
 ---
 
+## 可选：macOS 顶部状态栏人工交接助手（`macos-tray/`）
+
+如果你不想打开浏览器网页操作，可以编译运行零依赖原生 macOS 状态栏应用 `GeminiBridgeTray.app`（`LSUIElement` 驻留顶部菜单栏，不占 Dock）：
+
+```bash
+bash macos-tray/build.sh
+open macos-tray/GeminiBridgeTray.app
+```
+
+- 读取 `~/.gemini-local-bridge/handoff.json` 中当前待交接的任务单；
+- **完全人工触发、绝不自动回车**：
+  - 点击 **「唤起 Gemini.app → 新对话并粘贴」**：仅唤起窗口、`Cmd+N` 并粘贴草稿，由你本人检查后手动回车；
+  - 点击 **「唤起 Antigravity → 粘贴验收信息」**：仅切回窗口并粘贴验收提示，由你本人手动回车；
+  - 支持直接在状态栏切换本机 `approval` / `auto` 策略模式。
+
+---
+
 ## 延伸文档
 
 - **Agent 自动化安装与运维手册（Windows / macOS / Linux）**：[docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md)

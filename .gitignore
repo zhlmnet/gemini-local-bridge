@@ -1,4 +1,5 @@
 /target
+macos-tray/*.app/
 **/*.rs.bk
 .DS_Store
 *.log
