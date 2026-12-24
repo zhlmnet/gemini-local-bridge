@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Gemini Local Bridge - Linux System Tray Manual Handoff Helper.
+Gemini Local Bridge - Linux System Tray Manual Handoff & Native Approval Helper.
 
 Backend priority:
   1. AyatanaAppIndicator3 (GTK 3)
@@ -10,6 +10,7 @@ Backend priority:
 
 Compliance guarantees:
   - Strictly human-triggered via menu/button clicks.
+  - Native approvals communicate strictly with loopback control plane.
   - Copies prompts to clipboard and notifies via notify-send.
   - NEVER simulates keystrokes or pressing Enter.
 """
@@ -23,13 +24,19 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Set
 
 
 APP_ID = "gemini-bridge-tray"
-POLL_INTERVAL_SECONDS = 2.0
+LOOPBACK_HOST = "127.0.0.1"
+POLL_INTERVAL_SECONDS = 1.0
+
+
+def control_api_url(port: int, path: str) -> str:
+    return f"http://{LOOPBACK_HOST}:{port}{path}"
 
 
 def get_state_dir() -> Path:
@@ -39,13 +46,65 @@ def get_state_dir() -> Path:
     return Path.home() / ".gemini-local-bridge"
 
 
+def truncate_text(text: str, max_len: int = 44) -> str:
+    single = " ".join(text.splitlines()).strip()
+    if len(single) <= max_len:
+        return single
+    return single[: max_len - 3] + "..."
+
+
+def http_get_json(url: str, timeout: float = 1.0) -> Optional[Dict[str, Any]]:
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def http_post_json(
+    url: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 1.5
+) -> bool:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
 class BridgeState:
     def __init__(self) -> None:
         self.state_dir = get_state_dir()
         self.handoff_file = self.state_dir / "handoff.json"
         self.config_file = self.state_dir / "config.json"
+        self.runtime_file = self.state_dir / "runtime.json"
         self.last_loaded_ts: Optional[str] = None
         self.has_unread_task: bool = False
+
+        self.live_mode: Optional[str] = None
+        self.pending_approvals: List[Dict[str, Any]] = []
+        self.running_jobs: List[Dict[str, Any]] = []
+        self.prompted_approval_ids: Set[str] = set()
+
+    def discover_control_port(self) -> int:
+        for path in (self.runtime_file, self.config_file):
+            if path.is_file():
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        port = int(data.get("control_port") or 0)
+                        if port > 0:
+                            return port
+                except Exception:
+                    pass
+        return 47650
 
     def load_handoff(self) -> Optional[Dict[str, Any]]:
         if not self.handoff_file.is_file():
@@ -59,6 +118,8 @@ class BridgeState:
         return None
 
     def load_mode(self) -> str:
+        if self.live_mode in ("approval", "auto"):
+            return self.live_mode
         if not self.config_file.is_file():
             return "approval"
         try:
@@ -72,6 +133,16 @@ class BridgeState:
     def set_mode(self, mode: str) -> bool:
         if mode not in ("approval", "auto"):
             return False
+
+        # 1. Prefer hot-reloading the running local Rust control plane (loopback).
+        port = self.discover_control_port()
+        if http_post_json(control_api_url(port, "/api/mode"), {"mode": mode}, timeout=1.0):
+            self.live_mode = mode
+            label = "自动放行模式 (auto)" if mode == "auto" else "审批模式 (approval)"
+            send_notification("策略模式已热切换", f"当前本机策略：{label}")
+            return True
+
+        # 2. Fallback to atomic write to config.json when service is stopped.
         if not self.config_file.is_file():
             send_notification(
                 "Gemini Bridge",
@@ -84,7 +155,6 @@ class BridgeState:
                 return False
             data["mode"] = mode
             encoded = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-            # Atomic write via temp file in the same directory
             fd, tmp_path = tempfile.mkstemp(
                 prefix=".config.", suffix=".tmp", dir=str(self.state_dir)
             )
@@ -98,12 +168,87 @@ class BridgeState:
                         os.unlink(tmp_path)
                     except OSError:
                         pass
+            self.live_mode = mode
             label = "自动放行模式 (auto)" if mode == "auto" else "审批模式 (approval)"
             send_notification("策略模式已切换", f"当前本机策略：{label}")
             return True
         except Exception:
             send_notification("写入失败", "无法更新 config.json，请检查文件权限。")
             return False
+
+    def poll_api_state(self) -> List[Dict[str, Any]]:
+        """Poll local loopback /api/state. Returns newly discovered pending approvals."""
+        port = self.discover_control_port()
+        data = http_get_json(control_api_url(port, "/api/state"), timeout=1.0)
+        if not data:
+            return []
+
+        cfg = data.get("config")
+        if isinstance(cfg, dict) and cfg.get("mode") in ("approval", "auto"):
+            self.live_mode = str(cfg["mode"])
+
+        approvals = data.get("approvals")
+        if isinstance(approvals, list):
+            self.pending_approvals = [
+                item
+                for item in approvals
+                if isinstance(item, dict) and item.get("status") == "pending"
+            ]
+        else:
+            self.pending_approvals = []
+
+        jobs = data.get("jobs")
+        if isinstance(jobs, list):
+            self.running_jobs = [
+                job
+                for job in jobs
+                if isinstance(job, dict) and job.get("status") == "running"
+            ]
+        else:
+            self.running_jobs = []
+
+        current_ids = {str(item.get("id", "")) for item in self.pending_approvals}
+        self.prompted_approval_ids.intersection_update(current_ids)
+
+        new_items: List[Dict[str, Any]] = []
+        for item in self.pending_approvals:
+            apr_id = str(item.get("id", ""))
+            if apr_id and apr_id not in self.prompted_approval_ids:
+                self.prompted_approval_ids.add(apr_id)
+                new_items.append(item)
+        return new_items
+
+    def decide_approval(self, approval_id: str, decision: str) -> bool:
+        port = self.discover_control_port()
+        ok = http_post_json(
+            control_api_url(port, f"/api/approvals/{approval_id}/decide"),
+            {"decision": decision},
+            timeout=1.5,
+        )
+        if ok:
+            self.pending_approvals = [
+                it for it in self.pending_approvals if str(it.get("id")) != approval_id
+            ]
+            self.prompted_approval_ids.discard(approval_id)
+        else:
+            send_notification(
+                "审批提交失败",
+                f"无法连接本机端口 {port}，请确认 gemini-local-bridge 正在运行。",
+            )
+        return ok
+
+    def stop_job(self, job_id: str) -> bool:
+        port = self.discover_control_port()
+        ok = http_post_json(
+            control_api_url(port, f"/api/jobs/{job_id}/stop"),
+            None,
+            timeout=1.5,
+        )
+        if ok:
+            send_notification("已停止作业", f"已请求终止进程树 {job_id}。")
+        else:
+            send_notification("停止作业失败", f"无法连接本机端口 {port}。")
+        return ok
 
     def check_for_new_handoff(self) -> bool:
         """Check whether handoff.json updated_at changed."""
@@ -134,12 +279,123 @@ def send_notification(title: str, body: str) -> None:
     print(f"[{title}] {body}", file=sys.stderr, flush=True)
 
 
+def spawn_approval_dialog_process(port: int, approval_id: str) -> None:
+    """Spawn a standalone tkinter approval dialog process so GTK/pystray never blocks."""
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--approval-dialog", str(port), approval_id],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def run_standalone_approval_dialog(port: int, approval_id: str) -> int:
+    """Render a topmost native tkinter approval card for a single pending approval."""
+    data = http_get_json(control_api_url(port, "/api/state"), timeout=1.5)
+    if not data:
+        return 1
+    approvals = data.get("approvals") or []
+    target = next(
+        (
+            it
+            for it in approvals
+            if isinstance(it, dict)
+            and str(it.get("id")) == approval_id
+            and it.get("status") == "pending"
+        ),
+        None,
+    )
+    if target is None:
+        return 0
+
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except Exception:
+        return 1
+
+    root = tk.Tk()
+    is_high = str(target.get("risk", "")).lower() == "high"
+    root.title("⚠️ 高危命令 · 本地原生审批" if is_high else "Gemini Bridge · 待审批操作")
+    root.resizable(False, False)
+    try:
+        root.wm_attributes("-topmost", True)
+    except Exception:
+        pass
+
+    frame = ttk.Frame(root, padding=14)
+    frame.grid(row=0, column=0, sticky="nsew")
+
+    risk_color = "#dc2626" if is_high else "#d97706"
+    risk_text = "⚠️ 高危命令 · 需人工审批" if is_high else "🛡️ 待审批操作"
+    tk.Label(
+        frame,
+        text=risk_text,
+        fg=risk_color,
+        font=("TkDefaultFont", 11, "bold"),
+        anchor="w",
+    ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+
+    action = str(target.get("action") or "")
+    source = str(target.get("source") or "")
+    cwd = str(target.get("cwd") or "")
+    reason = str(target.get("reason") or "")
+    command = str(target.get("command") or "")
+    allow_prefix = str(target.get("allow_prefix") or "").strip()
+
+    ttk.Label(frame, text=f"动作：{action}    来源：{source}").grid(
+        row=1, column=0, columnspan=3, sticky="w"
+    )
+    ttk.Label(frame, text=f"目录：{cwd}").grid(
+        row=2, column=0, columnspan=3, sticky="w", pady=(2, 0)
+    )
+    if reason:
+        ttk.Label(frame, text=f"原因：{reason}").grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(2, 6)
+        )
+
+    cmd_box = tk.Text(frame, width=62, height=6, wrap="word", font=("TkFixedFont", 10))
+    cmd_box.insert("1.0", command)
+    cmd_box.configure(state="disabled")
+    cmd_box.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(4, 10))
+
+    def submit(decision: str) -> None:
+        http_post_json(
+            control_api_url(port, f"/api/approvals/{approval_id}/decide"),
+            {"decision": decision},
+            timeout=1.5,
+        )
+        root.destroy()
+
+    ttk.Button(frame, text="允许一次", command=lambda: submit("allow_once")).grid(
+        row=5, column=0, sticky="ew", padx=(0, 6)
+    )
+    if allow_prefix:
+        short_p = truncate_text(allow_prefix, 16)
+        ttk.Button(
+            frame,
+            text=f"允许同类 ({short_p})",
+            command=lambda: submit("allow_prefix"),
+        ).grid(row=5, column=1, sticky="ew", padx=3)
+        ttk.Button(frame, text="拒绝", command=lambda: submit("deny")).grid(
+            row=5, column=2, sticky="ew", padx=(6, 0)
+        )
+    else:
+        ttk.Button(frame, text="拒绝", command=lambda: submit("deny")).grid(
+            row=5, column=1, columnspan=2, sticky="ew", padx=(6, 0)
+        )
+
+    root.mainloop()
+    return 0
+
+
 def copy_to_clipboard(text: str, tk_root: Any = None) -> bool:
     if not text:
         return False
 
     commands = []
-    # Prefer wl-copy on Wayland sessions
     if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
         commands.append(["wl-copy"])
     if shutil.which("xclip"):
@@ -280,13 +536,92 @@ def try_run_appindicator(state: BridgeState) -> bool:
     indicator.set_status(indicator_mod.IndicatorStatus.ACTIVE)
 
     def update_label() -> None:
-        label = "GB ●" if state.has_unread_task else "GB"
-        indicator.set_label(label, "GB ●")
+        pending_cnt = len(state.pending_approvals)
+        if pending_cnt > 0:
+            label = f"⚠️ {pending_cnt}待审 GB"
+        elif state.has_unread_task:
+            label = "GB ●"
+        else:
+            label = "GB"
+        indicator.set_label(label, "⚠️ 99待审 GB")
 
     def build_menu() -> Any:
         menu = Gtk.Menu()
         handoff = state.load_handoff()
         mode = state.load_mode()
+        port = state.discover_control_port()
+
+        # 1. Pending approvals
+        if state.pending_approvals:
+            apr_hdr = Gtk.MenuItem(label=f"⚠️ 待审批操作（{len(state.pending_approvals)}）")
+            apr_hdr.set_sensitive(False)
+            menu.append(apr_hdr)
+
+            for item in state.pending_approvals:
+                apr_id = str(item.get("id") or "")
+                risk = str(item.get("risk") or "")
+                action = str(item.get("action") or "")
+                cmd = str(item.get("command") or "")
+                allow_prefix = str(item.get("allow_prefix") or "").strip()
+                prefix_tag = "[高危] " if risk == "high" else ""
+
+                mi = Gtk.MenuItem(label=f"{prefix_tag}{action}: {truncate_text(cmd, 38)}")
+                sub = Gtk.Menu()
+
+                mi_once = Gtk.MenuItem(label="允许一次")
+                mi_once.connect(
+                    "activate",
+                    lambda _w, aid=apr_id: (state.decide_approval(aid, "allow_once"), refresh_ui()),
+                )
+                sub.append(mi_once)
+
+                if allow_prefix:
+                    mi_prefix = Gtk.MenuItem(label=f"允许同类 ({allow_prefix})")
+                    mi_prefix.connect(
+                        "activate",
+                        lambda _w, aid=apr_id: (state.decide_approval(aid, "allow_prefix"), refresh_ui()),
+                    )
+                    sub.append(mi_prefix)
+
+                mi_deny = Gtk.MenuItem(label="拒绝")
+                mi_deny.connect(
+                    "activate",
+                    lambda _w, aid=apr_id: (state.decide_approval(aid, "deny"), refresh_ui()),
+                )
+                sub.append(mi_deny)
+
+                sub.append(Gtk.SeparatorMenuItem())
+                mi_pop = Gtk.MenuItem(label="弹出审批详情窗口")
+                mi_pop.connect(
+                    "activate",
+                    lambda _w, p=port, aid=apr_id: spawn_approval_dialog_process(p, aid),
+                )
+                sub.append(mi_pop)
+
+                mi.set_submenu(sub)
+                menu.append(mi)
+
+            menu.append(Gtk.SeparatorMenuItem())
+
+        # 2. Running Shell jobs
+        if state.running_jobs:
+            job_hdr = Gtk.MenuItem(label=f"运行中的 Shell 作业（{len(state.running_jobs)}）")
+            job_hdr.set_sensitive(False)
+            menu.append(job_hdr)
+            for job in state.running_jobs:
+                jid = str(job.get("job_id") or "")
+                jcmd = str(job.get("command") or "")
+                j_mi = Gtk.MenuItem(label=f"▶ {truncate_text(jcmd, 38)}")
+                j_sub = Gtk.Menu()
+                stop_mi = Gtk.MenuItem(label=f"停止进程树 ({jid})")
+                stop_mi.connect(
+                    "activate",
+                    lambda _w, job_id=jid: (state.stop_job(job_id), refresh_ui()),
+                )
+                j_sub.append(stop_mi)
+                j_mi.set_submenu(j_sub)
+                menu.append(j_mi)
+            menu.append(Gtk.SeparatorMenuItem())
 
         title = (handoff or {}).get("title") or ""
         project_dir = (handoff or {}).get("project_dir") or ""
@@ -345,14 +680,22 @@ def try_run_appindicator(state: BridgeState) -> bool:
         indicator.set_menu(build_menu())
 
     def poll_tick() -> bool:
-        if state.check_for_new_handoff():
-            refresh_ui()
-        else:
-            # Keep menu fresh in case config.json changed externally
-            refresh_ui()
+        state.check_for_new_handoff()
+        new_items = state.poll_api_state()
+        if new_items:
+            first = new_items[0]
+            aid = str(first.get("id") or "")
+            port = state.discover_control_port()
+            spawn_approval_dialog_process(port, aid)
+            send_notification(
+                "待审批操作",
+                f"{first.get('action', '')}: {truncate_text(str(first.get('command', '')), 60)}",
+            )
+        refresh_ui()
         return True
 
     state.check_for_new_handoff()
+    state.poll_api_state()
     refresh_ui()
     GLib.timeout_add(int(POLL_INTERVAL_SECONDS * 1000), poll_tick)
     Gtk.main()
@@ -369,12 +712,13 @@ def try_run_pystray(state: BridgeState) -> bool:
     except Exception:
         return False
 
-    def make_icon_image(unread: bool) -> Any:
+    def make_icon_image(unread: bool, pending: bool) -> Any:
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
-        draw.ellipse((4, 4, 60, 60), fill=(37, 99, 235, 255))
+        bg = (220, 38, 38, 255) if pending else (37, 99, 235, 255)
+        draw.ellipse((4, 4, 60, 60), fill=bg)
         draw.text((22, 18), "G", fill=(255, 255, 255, 255))
-        if unread:
+        if unread or pending:
             draw.ellipse((42, 4, 60, 22), fill=(245, 158, 11, 255))
         return img
 
@@ -383,17 +727,94 @@ def try_run_pystray(state: BridgeState) -> bool:
     def build_menu() -> Any:
         handoff = state.load_handoff()
         mode = state.load_mode()
+        port = state.discover_control_port()
         title = (handoff or {}).get("title") or ""
         project_dir = (handoff or {}).get("project_dir") or ""
         task_file = (handoff or {}).get("task_file") or ""
 
-        items = [
+        items = []
+
+        if state.pending_approvals:
+            items.append(
+                pystray.MenuItem(
+                    f"⚠️ 待审批操作（{len(state.pending_approvals)}）",
+                    None,
+                    enabled=False,
+                )
+            )
+            for apr in state.pending_approvals:
+                apr_id = str(apr.get("id") or "")
+                risk = str(apr.get("risk") or "")
+                action = str(apr.get("action") or "")
+                cmd = str(apr.get("command") or "")
+                allow_prefix = str(apr.get("allow_prefix") or "").strip()
+                prefix_tag = "[高危] " if risk == "high" else ""
+
+                sub_items = [
+                    pystray.MenuItem(
+                        "允许一次",
+                        lambda icon, _i, aid=apr_id: (state.decide_approval(aid, "allow_once"), update_icon(icon)),
+                    )
+                ]
+                if allow_prefix:
+                    sub_items.append(
+                        pystray.MenuItem(
+                            f"允许同类 ({allow_prefix})",
+                            lambda icon, _i, aid=apr_id: (state.decide_approval(aid, "allow_prefix"), update_icon(icon)),
+                        )
+                    )
+                sub_items.append(
+                    pystray.MenuItem(
+                        "拒绝",
+                        lambda icon, _i, aid=apr_id: (state.decide_approval(aid, "deny"), update_icon(icon)),
+                    )
+                )
+                sub_items.append(pystray.Menu.SEPARATOR)
+                sub_items.append(
+                    pystray.MenuItem(
+                        "弹出审批详情窗口",
+                        lambda _icon, _i, p=port, aid=apr_id: spawn_approval_dialog_process(p, aid),
+                    )
+                )
+                items.append(
+                    pystray.MenuItem(
+                        f"{prefix_tag}{action}: {truncate_text(cmd, 38)}",
+                        pystray.Menu(*sub_items),
+                    )
+                )
+            items.append(pystray.Menu.SEPARATOR)
+
+        if state.running_jobs:
+            items.append(
+                pystray.MenuItem(
+                    f"运行中的 Shell 作业（{len(state.running_jobs)}）",
+                    None,
+                    enabled=False,
+                )
+            )
+            for job in state.running_jobs:
+                jid = str(job.get("job_id") or "")
+                jcmd = str(job.get("command") or "")
+                items.append(
+                    pystray.MenuItem(
+                        f"▶ {truncate_text(jcmd, 38)}",
+                        pystray.Menu(
+                            pystray.MenuItem(
+                                f"停止进程树 ({jid})",
+                                lambda icon, _i, job_id=jid: (state.stop_job(job_id), update_icon(icon)),
+                            )
+                        ),
+                    )
+                )
+            items.append(pystray.Menu.SEPARATOR)
+
+        items.append(
             pystray.MenuItem(
                 f"当前任务：{title}" if title else "当前暂无待交接任务",
                 None,
                 enabled=False,
             )
-        ]
+        )
         if project_dir:
             items.append(pystray.MenuItem(f"目录：{project_dir}", None, enabled=False))
 
@@ -443,13 +864,16 @@ def try_run_pystray(state: BridgeState) -> bool:
     def update_icon(icon: Any) -> None:
         handoff = state.load_handoff()
         title = (handoff or {}).get("title") or ""
-        icon.icon = make_icon_image(state.has_unread_task)
-        if state.has_unread_task and title:
+        pending_cnt = len(state.pending_approvals)
+        icon.icon = make_icon_image(state.has_unread_task, pending_cnt > 0)
+        if pending_cnt > 0:
+            icon.title = f"⚠️ {pending_cnt} 待审 | Gemini Bridge"
+        elif state.has_unread_task and title:
             icon.title = f"● 新任务：{title}"
         elif title:
             icon.title = f"Gemini Bridge - {title}"
         else:
-            icon.title = "Gemini Bridge 人工交接助手（手动回车）"
+            icon.title = "Gemini Bridge 人工交接与原生审批助手（手动回车）"
         icon.menu = build_menu()
         try:
             icon.update_menu()
@@ -457,16 +881,27 @@ def try_run_pystray(state: BridgeState) -> bool:
             pass
 
     state.check_for_new_handoff()
+    state.poll_api_state()
     tray_icon = pystray.Icon(
         APP_ID,
-        make_icon_image(state.has_unread_task),
-        "Gemini Bridge 人工交接助手（手动回车）",
+        make_icon_image(state.has_unread_task, len(state.pending_approvals) > 0),
+        "Gemini Bridge 人工交接与原生审批助手（手动回车）",
         menu=build_menu(),
     )
 
     def poller() -> None:
         while not stop_event.wait(POLL_INTERVAL_SECONDS):
             state.check_for_new_handoff()
+            new_items = state.poll_api_state()
+            if new_items:
+                first = new_items[0]
+                aid = str(first.get("id") or "")
+                port = state.discover_control_port()
+                spawn_approval_dialog_process(port, aid)
+                send_notification(
+                    "待审批操作",
+                    f"{first.get('action', '')}: {truncate_text(str(first.get('command', '')), 60)}",
+                )
             update_icon(tray_icon)
 
     thread = threading.Thread(target=poller, daemon=True)
@@ -486,7 +921,7 @@ def try_run_tkinter(state: BridgeState) -> bool:
         return False
 
     root = tk.Tk()
-    root.title("Gemini Bridge 人工交接助手")
+    root.title("Gemini Bridge 人工交接与原生审批助手")
     root.resizable(False, False)
     try:
         root.wm_attributes("-topmost", True)
@@ -496,15 +931,41 @@ def try_run_tkinter(state: BridgeState) -> bool:
     frame = ttk.Frame(root, padding=12)
     frame.grid(row=0, column=0, sticky="nsew")
 
+    approval_var = tk.StringVar(value="待审批请求：0")
     title_var = tk.StringVar(value="当前暂无待交接任务")
     dir_var = tk.StringVar(value="")
     mode_var = tk.StringVar(value="本机策略：审批模式")
 
+    approval_label = tk.Label(
+        frame,
+        textvariable=approval_var,
+        fg="#d97706",
+        font=("TkDefaultFont", 10, "bold"),
+        anchor="w",
+    )
+    approval_label.grid(row=0, column=0, sticky="w", pady=(0, 4))
+
+    btn_open_approval = ttk.Button(
+        frame,
+        text="打开当前待审批弹窗",
+        width=40,
+        command=lambda: (
+            spawn_approval_dialog_process(
+                state.discover_control_port(), str(state.pending_approvals[0].get("id", ""))
+            )
+            if state.pending_approvals
+            else None
+        ),
+    )
+    btn_open_approval.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+
+    ttk.Separator(frame, orient="horizontal").grid(row=2, column=0, sticky="ew", pady=(0, 8))
+
     ttk.Label(frame, textvariable=title_var, font=("TkDefaultFont", 10, "bold")).grid(
-        row=0, column=0, sticky="w", pady=(0, 2)
+        row=3, column=0, sticky="w", pady=(0, 2)
     )
     dir_label = ttk.Label(frame, textvariable=dir_var, foreground="#555555")
-    dir_label.grid(row=1, column=0, sticky="w", pady=(0, 8))
+    dir_label.grid(row=4, column=0, sticky="w", pady=(0, 8))
 
     btn_gemini = ttk.Button(
         frame,
@@ -512,7 +973,7 @@ def try_run_tkinter(state: BridgeState) -> bool:
         width=40,
         command=lambda: (action_copy_gemini(state, tk_root=root), refresh_ui()),
     )
-    btn_gemini.grid(row=2, column=0, sticky="ew", pady=3)
+    btn_gemini.grid(row=5, column=0, sticky="ew", pady=3)
 
     btn_anti = ttk.Button(
         frame,
@@ -520,7 +981,7 @@ def try_run_tkinter(state: BridgeState) -> bool:
         width=40,
         command=lambda: action_copy_antigravity(state, tk_root=root),
     )
-    btn_anti.grid(row=3, column=0, sticky="ew", pady=3)
+    btn_anti.grid(row=6, column=0, sticky="ew", pady=3)
 
     btn_open_task = ttk.Button(
         frame,
@@ -528,11 +989,11 @@ def try_run_tkinter(state: BridgeState) -> bool:
         width=40,
         command=lambda: open_task_file((state.load_handoff() or {}).get("task_file")),
     )
-    btn_open_task.grid(row=4, column=0, sticky="ew", pady=3)
+    btn_open_task.grid(row=7, column=0, sticky="ew", pady=3)
 
-    ttk.Separator(frame, orient="horizontal").grid(row=5, column=0, sticky="ew", pady=8)
+    ttk.Separator(frame, orient="horizontal").grid(row=8, column=0, sticky="ew", pady=8)
 
-    ttk.Label(frame, textvariable=mode_var).grid(row=6, column=0, sticky="w", pady=(0, 4))
+    ttk.Label(frame, textvariable=mode_var).grid(row=9, column=0, sticky="w", pady=(0, 4))
 
     btn_toggle = ttk.Button(
         frame,
@@ -540,14 +1001,14 @@ def try_run_tkinter(state: BridgeState) -> bool:
         width=40,
         command=lambda: (action_toggle_mode(state), refresh_ui()),
     )
-    btn_toggle.grid(row=7, column=0, sticky="ew", pady=3)
+    btn_toggle.grid(row=10, column=0, sticky="ew", pady=3)
 
     ttk.Button(
         frame,
         text="退出 Gemini Bridge 助手",
         width=40,
         command=root.destroy,
-    ).grid(row=8, column=0, sticky="ew", pady=(6, 0))
+    ).grid(row=11, column=0, sticky="ew", pady=(6, 0))
 
     def refresh_ui() -> None:
         handoff = state.load_handoff()
@@ -555,14 +1016,24 @@ def try_run_tkinter(state: BridgeState) -> bool:
         title = (handoff or {}).get("title") or ""
         project_dir = (handoff or {}).get("project_dir") or ""
         task_file = (handoff or {}).get("task_file") or ""
+        pending_cnt = len(state.pending_approvals)
 
-        prefix = "● " if state.has_unread_task else ""
+        if pending_cnt > 0:
+            approval_var.set(f"⚠️ 待审批请求：{pending_cnt} 条")
+            approval_label.configure(fg="#dc2626")
+            btn_open_approval.state(["!disabled"])
+        else:
+            approval_var.set("待审批请求：0（免浏览器原生审批就绪）")
+            approval_label.configure(fg="#16a34a")
+            btn_open_approval.state(["disabled"])
+
+        prefix = f"⚠️ {pending_cnt}待审 | " if pending_cnt > 0 else ("● " if state.has_unread_task else "")
         if title:
             title_var.set(f"{prefix}当前任务：{title}")
             root.title(f"{prefix}Gemini Bridge - {title}")
         else:
             title_var.set("当前暂无待交接任务")
-            root.title("Gemini Bridge 人工交接助手")
+            root.title(f"{prefix}Gemini Bridge 人工交接与原生审批助手")
 
         dir_var.set(f"目录：{project_dir}" if project_dir else "")
 
@@ -582,10 +1053,16 @@ def try_run_tkinter(state: BridgeState) -> bool:
 
     def poll_loop() -> None:
         state.check_for_new_handoff()
+        new_items = state.poll_api_state()
+        if new_items:
+            first = new_items[0]
+            aid = str(first.get("id") or "")
+            spawn_approval_dialog_process(state.discover_control_port(), aid)
         refresh_ui()
         root.after(int(POLL_INTERVAL_SECONDS * 1000), poll_loop)
 
     state.check_for_new_handoff()
+    state.poll_api_state()
     refresh_ui()
     root.after(int(POLL_INTERVAL_SECONDS * 1000), poll_loop)
     root.mainloop()
@@ -593,6 +1070,13 @@ def try_run_tkinter(state: BridgeState) -> bool:
 
 
 def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "--approval-dialog":
+        try:
+            port = int(sys.argv[2])
+        except ValueError:
+            return 1
+        return run_standalone_approval_dialog(port, sys.argv[3])
+
     state = BridgeState()
     for runner in (try_run_appindicator, try_run_pystray, try_run_tkinter):
         if runner(state):

@@ -74,9 +74,14 @@ cargo build --release
 
 ---
 
-## 可选：三平台状态栏人工交接助手（macOS / Windows / Linux）
+## 可选：三平台状态栏原生审批与交接助手（macOS / Windows / Linux）
 
-如果你不想打开浏览器网页操作，可以按当前操作系统启动对应的轻量状态栏人工交接助手。三平台均读取 `~/.gemini-local-bridge/handoff.json`（Windows 为 `%USERPROFILE%\.gemini-local-bridge\handoff.json`，均支持 `GEMINI_LOCAL_BRIDGE_STATE_DIR` 覆盖），且严格遵守**完全人工触发、绝不自动回车**原则，并支持直接切换本机 `approval` / `auto` 策略模式：
+如果你不想打开浏览器网页操作，可以按当前操作系统启动对应的轻量状态栏助手。三平台均已内置**免浏览器原生审批**与**策略模式热切换**：
+
+- **自动端口发现**：Rust 后端启动时自动将本机监听端口写入 `~/.gemini-local-bridge/runtime.json`（不含 `secret_token`），三平台托盘自动轮询本机 `127.0.0.1` 控制面 `/api/state`（绝不暴露公网）。
+- **免浏览器原生审批卡片与菜单**：出现待审批操作时，状态栏即时显示待审角标并弹出原生置顶审批卡片（高危命令红色高亮），支持直接点击「允许一次 / 允许同类 / 拒绝」并同步在托盘菜单中一键审批或停止运行中的 Shell 进程树。
+- **模式热切换**：点击切换 `approval` / `auto` 优先通过本机 `/api/mode` 立即热生效，服务未运行时自动回退写入 `config.json`。
+- **合规人工交接**：同时读取 `~/.gemini-local-bridge/handoff.json`（Windows 为 `%USERPROFILE%\.gemini-local-bridge\handoff.json`，均支持 `GEMINI_LOCAL_BRIDGE_STATE_DIR` 覆盖），严格遵守**完全人工触发、绝不自动回车**原则。
 
 ### macOS（`macos-tray/`）
 

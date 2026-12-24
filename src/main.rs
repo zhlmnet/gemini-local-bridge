@@ -9,7 +9,7 @@ mod tunnel;
 mod web_ui;
 
 use crate::bridge::AppState;
-use crate::config::{config_path, BridgeConfig, BridgeMode};
+use crate::config::{config_path, write_runtime_ports, BridgeConfig, BridgeMode};
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
@@ -119,6 +119,7 @@ async fn main() {
             {
                 Ok(p) => {
                     state.config.write().await.control_port = p;
+                    let _ = write_runtime_ports(p, actual_mcp_port);
                     p
                 }
                 Err(e) => {
@@ -186,10 +187,13 @@ async fn main() {
 
             match web_ui::start_control_server(state.clone(), bind_port).await {
                 Ok(actual_port) => {
+                    state.config.write().await.control_port = actual_port;
+                    let active_mcp = *state.active_mcp_port.read().await;
+                    let _ = write_runtime_ports(actual_port, active_mcp);
                     eprintln!(
                         "Gemini Local Bridge daemon running\n  Control UI : http://127.0.0.1:{}\n  Local MCP  : http://127.0.0.1:{}\n  Mode       : {}\n  Config     : {}",
                         actual_port,
-                        *state.active_mcp_port.read().await,
+                        active_mcp,
                         cfg.mode,
                         config_path().display()
                     );
@@ -212,6 +216,8 @@ async fn main() {
 
             if let Ok(actual_port) = web_ui::start_control_server(state.clone(), bind_port).await {
                 state.config.write().await.control_port = actual_port;
+                let active_mcp = *state.active_mcp_port.read().await;
+                let _ = write_runtime_ports(actual_port, active_mcp);
                 eprintln!(
                     "[gemini-local-bridge] stdio MCP ready | Control UI: http://127.0.0.1:{}",
                     actual_port

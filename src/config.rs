@@ -94,8 +94,41 @@ pub fn config_path() -> PathBuf {
     state_dir().join("config.json")
 }
 
+pub fn runtime_path() -> PathBuf {
+    state_dir().join("runtime.json")
+}
+
 pub fn audit_log_path() -> PathBuf {
     state_dir().join("audit.jsonl")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RuntimePorts {
+    control_port: u16,
+    mcp_port: u16,
+    pid: u32,
+    updated_at: String,
+}
+
+/// Atomically write active local listener ports to `~/.gemini-local-bridge/runtime.json`
+/// so native tray helpers can auto-discover the running loopback control plane.
+/// Intentionally omits `secret_token`.
+pub fn write_runtime_ports(control_port: u16, mcp_port: u16) -> std::io::Result<()> {
+    let dir = state_dir();
+    fs::create_dir_all(&dir)?;
+    let path = runtime_path();
+    let tmp = dir.join("runtime.json.tmp");
+    let payload = RuntimePorts {
+        control_port,
+        mcp_port,
+        pid: std::process::id(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let data = serde_json::to_string_pretty(&payload)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 impl BridgeConfig {
@@ -136,5 +169,43 @@ impl BridgeConfig {
             let ws_canon = fs::canonicalize(ws).unwrap_or_else(|_| ws.clone());
             canon.starts_with(&ws_canon)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_runtime_ports_omits_secret_and_writes_ports() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "gemini_local_bridge_runtime_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let prev = std::env::var_os("GEMINI_LOCAL_BRIDGE_STATE_DIR");
+        unsafe {
+            std::env::set_var("GEMINI_LOCAL_BRIDGE_STATE_DIR", &tmp_dir);
+        }
+
+        let res = write_runtime_ports(47651, 47646);
+        let rt_path = runtime_path();
+        let raw = fs::read_to_string(&rt_path).unwrap_or_default();
+
+        // Restore env var immediately
+        unsafe {
+            if let Some(v) = prev {
+                std::env::set_var("GEMINI_LOCAL_BRIDGE_STATE_DIR", v);
+            } else {
+                std::env::remove_var("GEMINI_LOCAL_BRIDGE_STATE_DIR");
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert!(res.is_ok());
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["control_port"], 47651);
+        assert_eq!(val["mcp_port"], 47646);
+        assert!(val.get("secret_token").is_none());
     }
 }
