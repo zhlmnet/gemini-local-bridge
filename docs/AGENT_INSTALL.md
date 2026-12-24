@@ -228,7 +228,7 @@ try {
   Write-Output "Expected 401, got: $($_.Exception.Response.StatusCode.value__)"
 }
 
-# 3. 有效 MCP initialize + tools/list（期望返回 18 个工具）
+# 3. 有效 MCP initialize + tools/list（期望返回 12 个带 annotations 的标准工具）
 $InitBody = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 Invoke-RestMethod -Uri "$Origin/mcp/$Secret" -Method Post -ContentType "application/json" -Body $InitBody
 
@@ -250,7 +250,7 @@ curl -sS -o /dev/null -w "HTTP %{http_code}\n" -X POST "$ORIGIN/mcp/wrong" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"ping"}'
 
-# 3. 有效 MCP initialize + tools/list（期望返回 18 个工具）
+# 3. 有效 MCP initialize + tools/list（期望返回 12 个带 annotations 的标准工具）
 curl -sS -X POST "$ORIGIN/mcp/$SECRET" -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 curl -sS -X POST "$ORIGIN/mcp/$SECRET" -H "Content-Type: application/json" \
@@ -264,9 +264,9 @@ curl -sS -X POST "$ORIGIN/mcp/$SECRET" -H "Content-Type: application/json" \
 向用户输出以下清晰指引（由用户本人执行）：
 
 1. **接入 Gemini Web / `Gemini.app`（Cloud MCP）**：
-   - 打开 `https://gemini.google.com/apps`（或 Gemini 桌面端 → 设置 → 已关联的应用 → 自定义 MCP / Cloud MCP）；
+   - 由用户本人打开 `https://gemini.google.com/apps`（或 Gemini 桌面端 → 设置 → 已关联的应用 → 自定义 MCP / Cloud MCP）；
    - 名称填 `Rust Bridge`，URL 填 Step 4 输出的 `MCP HTTPS URL`，认证选 **None / 无认证**；
-   - 如希望免人工逐次确认，可在连接器设置里设为 **始终允许（Always allow）**，并在本地控制面板 `http://127.0.0.1:<port>` 切换为「全自动模式」。
+   - 默认推荐保持本机控制面板处于 **审批模式（`approval`）**，按需逐次审阅写文件与 Shell 命令。
 2. **接入本地 MCP（可选，无需隧道）**：
    - 在支持本地 stdio MCP 的客户端（如 Antigravity / Claude Code / Cursor / Gemini Desktop Local MCP）中配置：
      - **Windows**：
@@ -291,10 +291,6 @@ curl -sS -X POST "$ORIGIN/mcp/$SECRET" -H "Content-Type: application/json" \
          }
        }
        ```
-3. **可选：开启 Antigravity 全自动委派给 Gemini 桌面端**：
-   - 将 [docs/antigravity-rule.example.md](antigravity-rule.example.md) 复制到 `~/.gemini/config/rules/gemini-app-delegation.md`（Windows：`%USERPROFILE%\.gemini\config\rules\gemini-app-delegation.md`），替换二进制绝对路径即可。
-   - **macOS 额外权限**：在「系统设置 → 隐私与安全性 → 辅助功能」中勾选终端或 Antigravity，才能自动执行 `Cmd+N` / `Cmd+V` / 回车发送。
-   - **Windows 说明**：依赖 `WScript.Shell` 激活标题包含 `Gemini` 的窗口并发送 `Ctrl+N` / `Ctrl+V` / `Enter`；若未找到窗口，提示词仍会自动复制到系统剪贴板供手动 `Ctrl+V`。
 
 ---
 
@@ -304,6 +300,6 @@ curl -sS -X POST "$ORIGIN/mcp/$SECRET" -H "Content-Type: application/json" \
 | :--- | :--- |
 | Windows `cargo build` 报缺少 `link.exe` | 提示用户安装 Visual Studio Build Tools（勾选「使用 C++ 的桌面开发」）。 |
 | Cloudflare Quick Tunnel 报 HTTP 429 | 临时隧道触发官方限流，改用 Cloudflare Named Tunnel（`--tunnel-token` + `--origin`）或本地 stdio MCP（`mcp`）。 |
-| `delegate` 报 macOS 1002 错误 | 提示用户在「系统设置 → 隐私与安全性 → 辅助功能」授权当前终端/Antigravity。 |
 | `run_command` 返回 `outside registered workspaces` | 执行 `gemini-local-bridge add-workspace <目标路径>` 将项目目录加入白名单。 |
-| `run_command` 返回 `pending_approval` | 当前处于 `approval` 模式或命中高危命令；在本地控制面板 `http://127.0.0.1:<port>` 点击「允许」或切换「全自动模式」。 |
+| `read_file` 返回 `protected credential/state directory` | 命中内置敏感凭证目录守卫（如 `~/.ssh`、`~/.aws`、`~/.gemini-local-bridge`），属预期安全保护。 |
+| `run_command` 返回 `pending_approval` | 当前处于 `approval` 模式或命中高危命令；在本地控制面板 `http://127.0.0.1:<port>` 点击「允许」或切换模式。 |

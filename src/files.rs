@@ -1,10 +1,43 @@
-use crate::config::{dirs_home, BridgeConfig};
+use crate::config::{dirs_home, state_dir, BridgeConfig};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 const MAX_READ_BYTES: usize = 512 * 1024;
+
+/// Sensitive directories and credential files always blocked from file tool access,
+/// even when the user's home directory is registered as a workspace.
+const PROTECTED_HOME_SUBPATHS: &[&str] = &[
+    ".gemini-local-bridge",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".config/gh",
+    ".config/gcloud",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+];
+
+pub fn is_protected_path(path: &Path) -> bool {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let sd = fs::canonicalize(state_dir()).unwrap_or_else(|_| state_dir());
+    if canon.starts_with(&sd) {
+        return true;
+    }
+    let home = fs::canonicalize(dirs_home()).unwrap_or_else(|_| dirs_home());
+    for rel in PROTECTED_HOME_SUBPATHS {
+        let protected = home.join(rel);
+        let p_canon = fs::canonicalize(&protected).unwrap_or(protected);
+        if canon.starts_with(&p_canon) {
+            return true;
+        }
+    }
+    false
+}
 
 pub fn resolve_workspace_path(cfg: &BridgeConfig, raw: Option<&str>) -> Result<PathBuf, String> {
     let base = cfg
@@ -49,6 +82,12 @@ pub fn resolve_workspace_path(cfg: &BridgeConfig, raw: Option<&str>) -> Result<P
     if !cfg.is_cwd_allowed(&check_path) {
         return Err(format!(
             "Path '{}' is outside registered workspaces",
+            check_path.display()
+        ));
+    }
+    if is_protected_path(&check_path) {
+        return Err(format!(
+            "Path '{}' is inside a protected credential/state directory and cannot be accessed",
             check_path.display()
         ));
     }
@@ -268,4 +307,17 @@ pub async fn run_git(dir: &Path, subcommand: &str, args: &[String]) -> Result<Va
         "stdout": String::from_utf8_lossy(&output.stdout),
         "stderr": String::from_utf8_lossy(&output.stderr),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_protected_credential_paths() {
+        let home = dirs_home();
+        assert!(is_protected_path(&home.join(".ssh").join("id_rsa")));
+        assert!(is_protected_path(&state_dir().join("config.json")));
+        assert!(is_protected_path(&home.join(".aws").join("credentials")));
+    }
 }

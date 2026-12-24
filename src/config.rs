@@ -6,9 +6,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeMode {
-    /// Approval mode: non-allowlisted commands require explicit local approval.
+    /// Approval mode (default): non-allowlisted commands and file writes require explicit local approval.
     Approval,
-    /// Full-auto mode: normal commands run automatically; high-risk commands still require approval.
+    /// Auto mode: normal commands/writes inside registered workspaces run automatically; high-risk commands still require approval.
     Auto,
 }
 
@@ -37,14 +37,8 @@ pub struct BridgeConfig {
     pub secret_token: String,
     pub approval_wait_secs: u64,
     pub foreground_timeout_secs: u64,
-    pub clipboard_watch: bool,
-    pub auto_paste_result_to_gemini: bool,
     pub workspaces: Vec<PathBuf>,
     pub allowed_prefixes: Vec<String>,
-    /// Optional Antigravity ConversationService address (e.g. "127.0.0.1:xxxxx")
-    pub antigravity_ls_address: Option<String>,
-    /// Optional Antigravity CSRF token
-    pub antigravity_csrf_token: Option<String>,
 }
 
 fn default_mcp_port() -> u16 {
@@ -65,8 +59,6 @@ impl Default for BridgeConfig {
             secret_token: generate_secret_token(),
             approval_wait_secs: 30,
             foreground_timeout_secs: 20,
-            clipboard_watch: true,
-            auto_paste_result_to_gemini: false,
             workspaces: vec![home],
             allowed_prefixes: vec![
                 "ls".into(),
@@ -78,8 +70,6 @@ impl Default for BridgeConfig {
                 "which".into(),
                 "echo".into(),
             ],
-            antigravity_ls_address: std::env::var("ANTIGRAVITY_LS_ADDRESS").ok(),
-            antigravity_csrf_token: std::env::var("ANTIGRAVITY_CSRF_TOKEN").ok(),
         }
     }
 }
@@ -111,7 +101,7 @@ pub fn audit_log_path() -> PathBuf {
 impl BridgeConfig {
     pub fn load() -> Self {
         let path = config_path();
-        let mut cfg = if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(raw) = fs::read_to_string(&path) {
             let mut parsed = serde_json::from_str::<BridgeConfig>(&raw).unwrap_or_default();
             if !raw.contains("\"secret_token\"") || parsed.secret_token.trim().len() < 32 {
                 parsed.secret_token = generate_secret_token();
@@ -122,19 +112,7 @@ impl BridgeConfig {
             let default_cfg = Self::default();
             let _ = default_cfg.save();
             default_cfg
-        };
-        // Always refresh Antigravity env vars if present in current process environment
-        if let Ok(addr) = std::env::var("ANTIGRAVITY_LS_ADDRESS") {
-            if !addr.trim().is_empty() {
-                cfg.antigravity_ls_address = Some(addr);
-            }
         }
-        if let Ok(tok) = std::env::var("ANTIGRAVITY_CSRF_TOKEN") {
-            if !tok.trim().is_empty() {
-                cfg.antigravity_csrf_token = Some(tok);
-            }
-        }
-        cfg
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -151,7 +129,7 @@ impl BridgeConfig {
 
     pub fn is_cwd_allowed(&self, cwd: &Path) -> bool {
         if self.workspaces.is_empty() {
-            return true;
+            return false;
         }
         let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         self.workspaces.iter().any(|ws| {

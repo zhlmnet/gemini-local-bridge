@@ -1,16 +1,7 @@
-use crate::approval::{append_audit, notify_macos};
-use crate::bridge::{
-    build_delegated_prompt, build_followup_prompt, dispatch_to_antigravity, dispatch_to_gemini_app,
-    AppState,
-};
-use crate::config::BridgeMode;
+use crate::bridge::AppState;
 use crate::files::{
     apply_file_patch, file_access_scope, list_directory, read_file_content, run_git_read,
     search_files, write_file_content,
-};
-use crate::tasks::{
-    complete_task, create_task, find_matching_task, list_tasks, record_gemini_mcp_tokens,
-    reopen_task, wait_for_task_completion, TaskStatus,
 };
 use axum::{
     extract::{Path, State},
@@ -26,7 +17,8 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 /// Start the isolated Streamable HTTP MCP server on 127.0.0.1:<port>.
-/// Exposes ONLY `/healthz` and `/mcp/{secret}` — NEVER exposes local control or approval endpoints.
+/// Exposes ONLY `/healthz` and `/mcp/{secret}` — NEVER exposes local control, policy-edit,
+/// or approval endpoints. Strictly implements the standard Model Context Protocol (MCP).
 pub async fn start_mcp_http_server(state: Arc<AppState>, port: u16) -> Result<u16, String> {
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -56,7 +48,11 @@ pub async fn start_mcp_http_server(state: Arc<AppState>, port: u16) -> Result<u1
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "gemini-local-bridge", "version": env!("CARGO_PKG_VERSION") }))
+    Json(json!({
+        "ok": true,
+        "service": "gemini-local-bridge",
+        "version": env!("CARGO_PKG_VERSION")
+    }))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -77,7 +73,10 @@ async fn verify_secret(state: &AppState, provided: &str) -> bool {
 
 fn cors_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
@@ -104,8 +103,6 @@ async fn mcp_http_get(
     if !verify_secret(&state, &secret).await {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
-    // Streamable HTTP GET endpoint: return 405 Method Not Allowed when server-initiated SSE stream is unused
-    // (per MCP 2025-03-26 Streamable HTTP spec, clients fall back to POST-only cleanly).
     (StatusCode::METHOD_NOT_ALLOWED, cors_headers()).into_response()
 }
 
@@ -126,7 +123,11 @@ async fn mcp_http_post(
     Json(payload): Json<Value>,
 ) -> Response {
     if !verify_secret(&state, &secret).await {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid_secret" }))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid_secret" })),
+        )
+            .into_response();
     }
 
     let mut headers = cors_headers();
@@ -139,11 +140,10 @@ async fn mcp_http_post(
         headers.insert("mcp-session-id", hv);
     }
 
-    // Handle JSON-RPC batch or single message
     if let Some(arr) = payload.as_array() {
         let mut responses = Vec::new();
         for item in arr {
-            if let Some(resp) = handle_rpc_value(&state, item.clone(), "gemini_remote_mcp").await {
+            if let Some(resp) = handle_rpc_value(&state, item.clone(), "remote_mcp").await {
                 responses.push(resp);
             }
         }
@@ -153,13 +153,13 @@ async fn mcp_http_post(
         return (StatusCode::OK, headers, Json(Value::Array(responses))).into_response();
     }
 
-    match handle_rpc_value(&state, payload, "gemini_remote_mcp").await {
+    match handle_rpc_value(&state, payload, "remote_mcp").await {
         Some(resp) => (StatusCode::OK, headers, Json(resp)).into_response(),
         None => (StatusCode::ACCEPTED, headers).into_response(),
     }
 }
 
-/// Pure-Rust local stdio MCP server (for Antigravity local integration).
+/// Pure-Rust local stdio MCP server.
 pub async fn run_stdio_mcp(state: Arc<AppState>) -> io::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -183,7 +183,7 @@ pub async fn run_stdio_mcp(state: Arc<AppState>) -> io::Result<()> {
             }
         };
 
-        if let Some(resp) = handle_rpc_value(&state, req, "antigravity_stdio_mcp").await {
+        if let Some(resp) = handle_rpc_value(&state, req, "local_stdio_mcp").await {
             write_json_line(&mut stdout, &resp).await?;
         }
     }
@@ -200,7 +200,6 @@ pub async fn handle_rpc_value(
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    // Notifications (e.g. notifications/initialized) carry no id and expect no response.
     let id = id?;
 
     let response = match method {
@@ -221,7 +220,7 @@ pub async fn handle_rpc_value(
                         "name": "gemini-local-bridge",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Pure-Rust local MCP server connecting Gemini.app / Gemini Web and Antigravity to the user's macOS machine. Use file tools (list_directory, read_file, search_files, write_file, apply_patch), git_read, and run_command / command_status / stop_command. When finishing a task delegated with a task_id, always call report_done(task_id, status, summary, artifacts, next_step_suggestion)."
+                    "instructions": "Independent user-operated local MCP server providing guarded access to registered local project files, read-only Git inspection, and user-approved local shell commands. Always inspect scope with file_access_scope first, explain planned changes clearly, and wait for user approval when a mutating tool returns status='pending_approval'."
                 }
             })
         }
@@ -239,10 +238,6 @@ pub async fn handle_rpc_value(
                 .unwrap_or_else(|| json!({}));
             let result = handle_tool_call(state, source, name, &args).await;
             let text = serde_json::to_string_pretty(&result).unwrap_or_default();
-            if source == "gemini_remote_mcp" {
-                let req_str = serde_json::to_string(&args).unwrap_or_default();
-                record_gemini_mcp_tokens(&req_str, &text);
-            }
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -270,15 +265,33 @@ async fn write_json_line(stdout: &mut io::Stdout, val: &Value) -> io::Result<()>
 }
 
 fn tool_definitions() -> Value {
+    let read_only = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+    });
+    let mutating_local = json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+    });
+    let mutating_shell = json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+    });
+
     json!([
         {
             "name": "file_access_scope",
             "description": "Inspect registered local workspaces, default workspace, execution mode (approval/auto), and allowlisted command prefixes.",
+            "annotations": read_only,
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "list_directory",
-            "description": "List files and directories inside a registered local workspace path (supports '~' and relative paths).",
+            "description": "List files and directories inside a registered local workspace path (protected credential/state paths are always blocked).",
+            "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -291,6 +304,7 @@ fn tool_definitions() -> Value {
         {
             "name": "read_file",
             "description": "Read a UTF-8 text file (optionally by 1-based start_line/end_line) inside registered workspaces.",
+            "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -304,6 +318,7 @@ fn tool_definitions() -> Value {
         {
             "name": "search_files",
             "description": "Search text/regex across files in a registered local workspace using ripgrep/grep.",
+            "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -316,7 +331,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "write_file",
-            "description": "Create or overwrite a text file inside registered workspaces (gated by Approval / Auto mode).",
+            "description": "Create or overwrite a text file inside registered workspaces (requires local user approval in approval mode).",
+            "annotations": mutating_local,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -328,7 +344,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "apply_patch",
-            "description": "Replace a unique target snippet inside an existing local file (gated by Approval / Auto mode).",
+            "description": "Replace a unique target snippet inside an existing local file (requires local user approval in approval mode).",
+            "annotations": mutating_local,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -342,6 +359,7 @@ fn tool_definitions() -> Value {
         {
             "name": "git_read",
             "description": "Run a read-only git command (status, diff, log, branch, show, rev-parse, tag) inside a registered workspace.",
+            "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -354,12 +372,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_command",
-            "description": "Execute a local shell command through the Rust policy engine (supports Approval mode and Full-Auto mode, prefix allowlists, high-risk guardrails, and background handoff).",
+            "description": "Execute a local shell command through the local policy & approval engine (high-risk commands always require explicit local user approval).",
+            "annotations": mutating_shell,
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command to run via /bin/zsh -lc" },
-                    "cwd": { "type": "string", "description": "Optional working directory (must be inside registered workspaces)" },
+                    "command": { "type": "string", "description": "Shell command to run" },
+                    "cwd": { "type": "string", "description": "Optional working directory inside registered workspaces" },
                     "background": { "type": "boolean", "description": "Run immediately in background and return job_id" },
                     "timeout_seconds": { "type": "integer", "description": "Foreground wait timeout (default 20, max 60)" }
                 },
@@ -369,6 +388,7 @@ fn tool_definitions() -> Value {
         {
             "name": "command_status",
             "description": "Inspect the status, exit code, and stdout/stderr tail of a running or completed shell job.",
+            "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -382,6 +402,7 @@ fn tool_definitions() -> Value {
         {
             "name": "stop_command",
             "description": "Terminate a running shell job and its entire child process group.",
+            "annotations": mutating_local,
             "inputSchema": {
                 "type": "object",
                 "properties": { "job_id": { "type": "string" } },
@@ -390,7 +411,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "approval_status",
-            "description": "Check or wait for a pending local approval request.",
+            "description": "Check or wait for a pending local user approval request.",
+            "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -401,80 +423,10 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "report_done",
-            "description": "Report completion/failure/blocker of a delegated task back to Antigravity immediately (wakes up waiting Antigravity session).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" },
-                    "status": { "type": "string", "enum": ["completed", "failed", "blocked"], "default": "completed" },
-                    "summary": { "type": "string" },
-                    "artifacts": { "type": "array", "items": { "type": "string" } },
-                    "next_step_suggestion": { "type": "string" }
-                },
-                "required": ["task_id", "summary"]
-            }
-        },
-        {
-            "name": "get_task_result",
-            "description": "Check or wait for a delegated Gemini.app task completion report by task_id.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" },
-                    "wait_seconds": { "type": "integer", "default": 0 }
-                },
-                "required": ["task_id"]
-            }
-        },
-        {
-            "name": "list_tasks",
-            "description": "List recent delegated tasks and their completion status/summaries.",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
             "name": "get_bridge_status",
-            "description": "Return current bridge mode, tunnel status, workspaces, allowed command prefixes, pending approvals, and active jobs.",
+            "description": "Read-only summary of current local bridge mode, registered workspaces, allowed command prefixes, pending approvals, and recent jobs.",
+            "annotations": read_only,
             "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "set_bridge_mode",
-            "description": "Switch execution mode between 'approval' and 'auto'.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "mode": { "type": "string", "enum": ["approval", "auto"] } },
-                "required": ["mode"]
-            }
-        },
-        {
-            "name": "dispatch_to_gemini_app",
-            "description": "Delegate a new task (Cmd+N) or continue an existing task (reuses task_id) in local macOS Gemini.app.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string" },
-                    "task_id": { "type": "string" },
-                    "new_chat": { "type": "boolean" },
-                    "with_shell_protocol": { "type": "boolean", "default": true },
-                    "cwd": { "type": "string" },
-                    "recommended_model": { "type": "string" },
-                    "auto_send": { "type": "boolean", "default": false }
-                },
-                "required": ["prompt"]
-            }
-        },
-        {
-            "name": "dispatch_to_antigravity",
-            "description": "Create a new conversation/task in local Antigravity via ConversationService.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string" },
-                    "title": { "type": "string" },
-                    "model": { "type": "string" }
-                },
-                "required": ["prompt"]
-            }
         }
     ])
 }
@@ -653,166 +605,20 @@ async fn handle_tool_call(
                 None => json!({ "status": "not_found", "approval_id": id }),
             }
         }
-        "report_done" => {
-            let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
-            let status_str = args
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("completed");
-            let status = match status_str {
-                "failed" => TaskStatus::Failed,
-                "blocked" => TaskStatus::Blocked,
-                _ => TaskStatus::Completed,
-            };
-            let summary = args
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let artifacts: Vec<String> = args
-                .get("artifacts")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let next_step = args
-                .get("next_step_suggestion")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            match complete_task(task_id, status, summary, artifacts, next_step) {
-                Ok(task) => {
-                    append_audit("task_reported_done", &task);
-                    notify_macos(
-                        "Gemini Local Bridge · 任务已回报 Antigravity",
-                        &format!("[{}] {:?}", task.task_id, task.status),
-                    );
-                    json!({ "status": "reported_to_antigravity", "task": task })
-                }
-                Err(e) => json!({ "status": "error", "error": e }),
-            }
-        }
-        "get_task_result" => {
-            let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
-            let wait = args
-                .get("wait_seconds")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .min(35);
-            match wait_for_task_completion(task_id, wait).await {
-                Some(task) => json!({ "status": "ok", "task": task }),
-                None => json!({ "status": "not_found", "task_id": task_id }),
-            }
-        }
-        "list_tasks" => json!({ "status": "ok", "tasks": list_tasks() }),
         "get_bridge_status" => {
             let cfg = state.config.read().await.clone();
             let approvals = state.approvals.list().await;
             let jobs = state.shell.list().await;
-            let tunnel = state.tunnel.status().await;
             json!({
                 "mode": cfg.mode,
-                "control_ui": format!("http://127.0.0.1:{}", cfg.control_port),
-                "tunnel": tunnel,
                 "workspaces": cfg.workspaces,
                 "allowed_prefixes": cfg.allowed_prefixes,
-                "pending_approvals": approvals.into_iter().filter(|a| a.status == crate::approval::ApprovalStatus::Pending).collect::<Vec<_>>(),
+                "pending_approvals": approvals
+                    .into_iter()
+                    .filter(|a| a.status == crate::approval::ApprovalStatus::Pending)
+                    .collect::<Vec<_>>(),
                 "recent_jobs": jobs.into_iter().take(10).collect::<Vec<_>>(),
             })
-        }
-        "set_bridge_mode" => {
-            let mode_str = args.get("mode").and_then(|v| v.as_str()).unwrap_or("");
-            let mode = match mode_str {
-                "approval" => BridgeMode::Approval,
-                "auto" => BridgeMode::Auto,
-                _ => return json!({ "status": "error", "error": "mode must be 'approval' or 'auto'" }),
-            };
-            let updated = state.set_mode(mode).await;
-            json!({ "status": "ok", "mode": updated.mode })
-        }
-        "dispatch_to_gemini_app" => {
-            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-            let existing_ref = args
-                .get("task_id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty());
-            let with_proto = args
-                .get("with_shell_protocol")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let cwd = args.get("cwd").and_then(|v| v.as_str());
-            let recommended_model = args.get("recommended_model").and_then(|v| v.as_str());
-            let auto_send = args
-                .get("auto_send")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-
-            let (new_chat, final_text, active_task_id) = if let Some(ref_str) = existing_ref {
-                let matched = match find_matching_task(ref_str) {
-                    Some(t) => t,
-                    None => {
-                        return json!({
-                            "status": "not_found",
-                            "error": format!("No previous task matching '{}'", ref_str)
-                        })
-                    }
-                };
-                let reopened = match reopen_task(&matched.task_id, prompt.to_string()) {
-                    Ok(t) => t,
-                    Err(e) => return json!({ "status": "error", "error": e }),
-                };
-                let text = build_followup_prompt(&reopened.task_id, prompt);
-                let open_new = args
-                    .get("new_chat")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                (open_new, text, Some(reopened.task_id))
-            } else if with_proto {
-                let cfg = state.config.read().await.clone();
-                let created = match create_task(prompt.to_string(), cwd.map(String::from)) {
-                    Ok(t) => t,
-                    Err(e) => return json!({ "status": "error", "error": e.to_string() }),
-                };
-                let text = build_delegated_prompt(&cfg, &created.task_id, prompt, cwd);
-                let open_new = args
-                    .get("new_chat")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                (open_new, text, Some(created.task_id))
-            } else {
-                let open_new = args
-                    .get("new_chat")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                (open_new, prompt.to_string(), None)
-            };
-
-            match dispatch_to_gemini_app(&final_text, new_chat, auto_send, recommended_model).await
-            {
-                Ok(mut v) => {
-                    if let Some(tid) = active_task_id {
-                        v["task_id"] = Value::String(tid);
-                    }
-                    v
-                }
-                Err(e) => json!({ "status": "error", "error": e }),
-            }
-        }
-        "dispatch_to_antigravity" => {
-            let prompt = args
-                .get("prompt")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let title = args.get("title").and_then(|v| v.as_str()).map(String::from);
-            let model = args.get("model").and_then(|v| v.as_str()).map(String::from);
-            let cfg = state.config.read().await.clone();
-            match dispatch_to_antigravity(&cfg, title, prompt, model).await {
-                Ok(v) => v,
-                Err(e) => json!({ "status": "error", "error": e }),
-            }
         }
         _ => json!({ "status": "error", "error": format!("Unknown tool: {}", name) }),
     }
