@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Foundation
 
 struct HandoffPayload: Codable {
@@ -137,6 +138,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pollHandoff()
     }
 
+    private func isAccessibilityTrusted(prompt: Bool) -> Bool {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let opts = [key: prompt] as CFDictionary
+        return AXIsProcessTrustedWithOptions(opts)
+    }
+
     private func loadHandoff() -> HandoffPayload? {
         guard let data = try? Data(contentsOf: handoffFile) else { return nil }
         return try? JSONDecoder().decode(HandoffPayload.self, from: data)
@@ -231,6 +238,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let handoff = loadHandoff()
         let mode = loadBridgeMode()
+        let trusted = isAccessibilityTrusted(prompt: false)
+
+        if !trusted {
+            let warn = NSMenuItem(
+                title: "⚠️ 未授权辅助功能（点击前往授权以自动 Cmd+N/Cmd+V）",
+                action: #selector(handleRequestAccessibility),
+                keyEquivalent: ""
+            )
+            warn.target = self
+            menu.addItem(warn)
+            menu.addItem(NSMenuItem.separator())
+        }
 
         let headerTitle = handoff.map { "当前任务：\($0.title)" } ?? "当前暂无待交接任务"
         let headerItem = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
@@ -298,28 +317,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pb.setString(text, forType: .string)
     }
 
-    /// Human-initiated draft helper ONLY: activates app and pastes draft. NEVER presses Enter.
-    private func activateAndPaste(appPath: String, processName: String, newChat: Bool) {
-        let openTask = Process()
-        openTask.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        openTask.arguments = ["-a", appPath]
-        try? openTask.run()
-        openTask.waitUntilExit()
+    /// Send a single Cmd+<key> shortcut via native CGEvent. Strictly NEVER sends Return/Enter.
+    private func sendCmdKey(_ keyCode: CGKeyCode) {
+        guard let src = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else {
+            return
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.post(tap: .cghidEventTap)
+        usleep(30_000)
+        up.post(tap: .cghidEventTap)
+    }
 
-        let newChatCmd = newChat ? "keystroke \"n\" using command down\ndelay 0.45\n" : ""
-        let script = """
-        delay 0.35
-        tell application "System Events"
-            tell process "\(processName)"
-                \(newChatCmd)keystroke "v" using command down
-            end tell
-        end tell
-        """
+    private func log(_ msg: String) {
+        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(msg)\n"
+        let url = URL(fileURLWithPath: "/tmp/gemini-bridge-tray.log")
+        if let fh = try? FileHandle(forWritingTo: url) {
+            fh.seekToEndOfFile()
+            if let d = line.data(using: .utf8) { fh.write(d) }
+            try? fh.close()
+        } else {
+            try? line.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
 
-        let osa = Process()
-        osa.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        osa.arguments = ["-e", script]
-        try? osa.run()
+    /// Reliably bring target app to foreground (compatible with AeroSpace/macOS spaces),
+    /// then send Cmd+N (if newChat) and Cmd+V. Strictly NEVER presses Return/Enter.
+    private func activateAndPaste(appPath: String, processName: String, bundleId: String?, newChat: Bool) {
+        let trusted = isAccessibilityTrusted(prompt: false)
+        log("activateAndPaste app=\(processName) newChat=\(newChat) axTrusted=\(trusted)")
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            // 1. Use LaunchServices `open -a` so tiling WMs like AeroSpace switch workspace cleanly.
+            let openProc = Process()
+            openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            openProc.arguments = ["-a", appPath]
+            try? openProc.run()
+            openProc.waitUntilExit()
+
+            // 2. Also activate via NSRunningApplication on main thread.
+            DispatchQueue.main.sync {
+                if let bid = bundleId,
+                   let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+                    if #available(macOS 14.0, *) {
+                        NSApp.yieldActivation(to: app)
+                    }
+                    app.activate(options: .activateAllWindows)
+                }
+            }
+
+            usleep(500_000) // 500ms for workspace/window focus settle
+
+            // 3. Send Cmd+N (if newChat) and Cmd+V via CGEvent (NEVER Return/Enter).
+            if newChat {
+                self.sendCmdKey(45) // Cmd+N
+                usleep(550_000)     // 550ms for new chat composer
+            }
+            self.sendCmdKey(9)      // Cmd+V
+            self.log("sent CGEvent keys newChat=\(newChat) paste=true")
+        }
+    }
+
+    @objc private func handleRequestAccessibility() {
+        _ = isAccessibilityTrusted(prompt: true)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func handleSendToGemini() {
@@ -327,9 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hudPanel.orderOut(nil)
         markHandoffIdle()
         copyToClipboard(h.gemini_prompt)
-        DispatchQueue.global(qos: .userInitiated).async {
-            self.activateAndPaste(appPath: "/Applications/Gemini.app", processName: "Gemini", newChat: true)
-        }
+        activateAndPaste(appPath: "/Applications/Gemini.app", processName: "Gemini", bundleId: "com.google.GeminiMacOS", newChat: true)
     }
 
     @objc private func handleSendToAntigravity() {
@@ -337,9 +400,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hudPanel.orderOut(nil)
         markHandoffIdle()
         copyToClipboard(h.verify_prompt)
-        DispatchQueue.global(qos: .userInitiated).async {
-            self.activateAndPaste(appPath: "/Applications/Antigravity.app", processName: "Antigravity", newChat: false)
-        }
+        activateAndPaste(appPath: "/Applications/Antigravity.app", processName: "Antigravity", bundleId: nil, newChat: false)
     }
 
     @objc private func handleOpenTaskFile() {
