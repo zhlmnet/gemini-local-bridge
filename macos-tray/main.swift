@@ -3,6 +3,7 @@ import Foundation
 
 struct HandoffPayload: Codable {
     var title: String
+    var direction: String? // "to_gemini" | "to_antigravity" | "idle"
     var task_file: String?
     var project_dir: String?
     var gemini_prompt: String
@@ -10,47 +11,146 @@ struct HandoffPayload: Codable {
     var updated_at: String?
 }
 
+final class FloatingArrowPanel: NSPanel {
+    private let arrowButton = NSButton()
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let closeButton = NSButton()
+    private var onAction: (() -> Void)?
+    private var onDismiss: (() -> Void)?
+
+    init() {
+        let rect = NSRect(x: 0, y: 0, width: 320, height: 84)
+        super.init(
+            contentRect: rect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.level = .floating
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = true
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        self.isMovableByWindowBackground = true
+
+        let visual = NSVisualEffectView(frame: rect)
+        visual.material = .hudWindow
+        visual.state = .active
+        visual.wantsLayer = true
+        visual.layer?.cornerRadius = 22
+        visual.layer?.borderWidth = 1.5
+        visual.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        visual.layer?.masksToBounds = true
+        self.contentView = visual
+
+        arrowButton.frame = NSRect(x: 16, y: 30, width: 264, height: 42)
+        arrowButton.isBordered = false
+        arrowButton.font = NSFont.systemFont(ofSize: 22, weight: .bold)
+        arrowButton.contentTintColor = .white
+        arrowButton.target = self
+        arrowButton.action = #selector(clickedArrow)
+        visual.addSubview(arrowButton)
+
+        subtitleLabel.frame = NSRect(x: 20, y: 10, width: 280, height: 18)
+        subtitleLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        subtitleLabel.textColor = NSColor.white.withAlphaComponent(0.75)
+        subtitleLabel.alignment = .center
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        visual.addSubview(subtitleLabel)
+
+        closeButton.frame = NSRect(x: 288, y: 52, width: 22, height: 22)
+        closeButton.title = "×"
+        closeButton.isBordered = false
+        closeButton.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        closeButton.contentTintColor = NSColor.white.withAlphaComponent(0.65)
+        closeButton.target = self
+        closeButton.action = #selector(clickedClose)
+        visual.addSubview(closeButton)
+    }
+
+    func showCentered(
+        label: String,
+        subtitle: String,
+        accentColor: NSColor,
+        onAction: @escaping () -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.onAction = onAction
+        self.onDismiss = onDismiss
+        arrowButton.title = label
+        arrowButton.contentTintColor = accentColor
+        subtitleLabel.stringValue = subtitle
+        if let screen = NSScreen.main {
+            let vf = screen.visibleFrame
+            let x = vf.midX - frame.width / 2
+            let y = vf.midY - frame.height / 2
+            setFrameOrigin(NSPoint(x: x, y: y))
+        }
+        orderFrontRegardless()
+    }
+
+    @objc private func clickedArrow() {
+        orderOut(nil)
+        onAction?()
+    }
+
+    @objc private func clickedClose() {
+        orderOut(nil)
+        onDismiss?()
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
     private var pollTimer: Timer?
-    private var lastLoadedTimestamp: String?
-    private var hasUnreadTask: Bool = false
+    private var hudPanel = FloatingArrowPanel()
+    private var lastShownKey: String = ""
 
-    private var stateDir: URL {
-        if let custom = ProcessInfo.processInfo.environment["GEMINI_LOCAL_BRIDGE_STATE_DIR"],
+    /// Non-sensitive handoff file readable/writable by both Antigravity and Gemini.app MCP.
+    private var handoffFile: URL {
+        if let custom = ProcessInfo.processInfo.environment["GEMINI_BRIDGE_HANDOFF_FILE"],
            !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return URL(fileURLWithPath: custom, isDirectory: true)
+            return URL(fileURLWithPath: custom)
         }
         return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".gemini-local-bridge", isDirectory: true)
-    }
-
-    private var handoffFile: URL {
-        stateDir.appendingPathComponent("handoff.json")
+            .appendingPathComponent(".gemini-bridge-handoff.json")
     }
 
     private var configFile: URL {
-        stateDir.appendingPathComponent("config.json")
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini-local-bridge", isDirectory: true)
+            .appendingPathComponent("config.json")
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        updateStatusTitle()
+        updateStatusTitle(direction: "idle")
 
         menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.checkForNewHandoff()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+            self?.pollHandoff()
         }
-        checkForNewHandoff()
+        pollHandoff()
     }
 
     private func loadHandoff() -> HandoffPayload? {
         guard let data = try? Data(contentsOf: handoffFile) else { return nil }
         return try? JSONDecoder().decode(HandoffPayload.self, from: data)
+    }
+
+    private func markHandoffIdle() {
+        guard var h = loadHandoff() else { return }
+        h.direction = "idle"
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(h) {
+            try? data.write(to: handoffFile, options: .atomic)
+        }
+        updateStatusTitle(direction: "idle")
     }
 
     private func loadBridgeMode() -> String {
@@ -73,24 +173,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func checkForNewHandoff() {
+    private func pollHandoff() {
         guard let h = loadHandoff() else { return }
-        let ts = h.updated_at ?? h.title
-        if lastLoadedTimestamp == nil {
-            lastLoadedTimestamp = ts
-            hasUnreadTask = true
-            updateStatusTitle()
-        } else if lastLoadedTimestamp != ts {
-            lastLoadedTimestamp = ts
-            hasUnreadTask = true
-            updateStatusTitle()
+        let dir = h.direction ?? "idle"
+        updateStatusTitle(direction: dir)
+
+        if dir == "idle" {
+            if hudPanel.isVisible {
+                hudPanel.orderOut(nil)
+            }
+            return
+        }
+
+        let key = "\(dir)|\(h.updated_at ?? h.title)"
+        if key == lastShownKey {
+            return
+        }
+        lastShownKey = key
+
+        if dir == "to_gemini" {
+            hudPanel.showCentered(
+                label: "《=  发给 Gemini",
+                subtitle: "\(h.title)（点击粘贴，手动回车）",
+                accentColor: NSColor.systemCyan,
+                onAction: { [weak self] in self?.handleSendToGemini() },
+                onDismiss: { [weak self] in self?.markHandoffIdle() }
+            )
+        } else if dir == "to_antigravity" {
+            hudPanel.showCentered(
+                label: "贴回 Antigravity  =》",
+                subtitle: "\(h.title)（点击粘贴验收，手动回车）",
+                accentColor: NSColor.systemGreen,
+                onAction: { [weak self] in self?.handleSendToAntigravity() },
+                onDismiss: { [weak self] in self?.markHandoffIdle() }
+            )
         }
     }
 
-    private func updateStatusTitle() {
+    private func updateStatusTitle(direction: String) {
         guard let button = statusItem?.button else { return }
-        button.title = hasUnreadTask ? "⇄ GB ●" : "⇄ GB"
-        button.toolTip = "Gemini Bridge 人工交接助手（点击操作，绝不自动回车）"
+        switch direction {
+        case "to_gemini":
+            button.title = "《= GB"
+        case "to_antigravity":
+            button.title = "GB =》"
+        default:
+            button.title = "⇄ GB"
+        }
+        button.toolTip = "Gemini Bridge 人工交接助手（点击箭头粘贴，绝不自动回车）"
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -102,7 +232,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let handoff = loadHandoff()
         let mode = loadBridgeMode()
 
-        // Current task header
         let headerTitle = handoff.map { "当前任务：\($0.title)" } ?? "当前暂无待交接任务"
         let headerItem = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
         headerItem.isEnabled = false
@@ -116,9 +245,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        // Action 1: Send to Gemini.app (New chat + Paste, NO auto-enter)
         let toGemini = NSMenuItem(
-            title: "📤 唤起 Gemini.app → 新对话并粘贴（手动回车）",
+            title: "《= 唤起 Gemini.app → 新对话并粘贴（手动回车）",
             action: #selector(handleSendToGemini),
             keyEquivalent: "g"
         )
@@ -126,9 +254,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toGemini.isEnabled = (handoff != nil)
         menu.addItem(toGemini)
 
-        // Action 2: Send verification prompt back to Antigravity (Paste, NO auto-enter)
         let toAntigravity = NSMenuItem(
-            title: "✅ 唤起 Antigravity → 粘贴验收信息（手动回车）",
+            title: "=》 唤起 Antigravity → 粘贴验收信息（手动回车）",
             action: #selector(handleSendToAntigravity),
             keyEquivalent: "a"
         )
@@ -138,7 +265,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        // Open TASK.md if present
         if let tf = handoff?.task_file, FileManager.default.fileExists(atPath: tf) {
             let openTask = NSMenuItem(
                 title: "📄 打开任务单文件",
@@ -149,7 +275,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(openTask)
         }
 
-        // Mode indicator & quick switch
         let modeLabel = (mode == "auto") ? "自动放行模式" : "审批模式"
         let modeItem = NSMenuItem(title: "本机策略：\(modeLabel)", action: nil, keyEquivalent: "")
         modeItem.isEnabled = false
@@ -199,8 +324,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func handleSendToGemini() {
         guard let h = loadHandoff() else { return }
-        hasUnreadTask = false
-        updateStatusTitle()
+        hudPanel.orderOut(nil)
+        markHandoffIdle()
         copyToClipboard(h.gemini_prompt)
         DispatchQueue.global(qos: .userInitiated).async {
             self.activateAndPaste(appPath: "/Applications/Gemini.app", processName: "Gemini", newChat: true)
@@ -209,6 +334,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func handleSendToAntigravity() {
         guard let h = loadHandoff() else { return }
+        hudPanel.orderOut(nil)
+        markHandoffIdle()
         copyToClipboard(h.verify_prompt)
         DispatchQueue.global(qos: .userInitiated).async {
             self.activateAndPaste(appPath: "/Applications/Antigravity.app", processName: "Antigravity", newChat: false)

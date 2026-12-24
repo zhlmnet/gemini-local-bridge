@@ -1,5 +1,7 @@
 /target
 macos-tray/*.app/
+__pycache__/
+*.pyc
 **/*.rs.bk
 .DS_Store
 *.log

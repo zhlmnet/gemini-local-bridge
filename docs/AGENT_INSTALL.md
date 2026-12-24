@@ -294,6 +294,40 @@ curl -sS -X POST "$ORIGIN/mcp/$SECRET" -H "Content-Type: application/json" \
 
 ---
 
+## 可选 Step 7：启动三平台状态栏人工交接助手
+
+如需在桌面托盘/状态栏中一键复制或粘贴交接提示词、打开任务单与切换 `approval` / `auto` 模式（**完全人工点击触发，绝不模拟回车**），可按平台执行：
+
+### macOS（`macos-tray/`）
+
+```bash
+cd "$HOME/gemini-local-bridge"
+bash macos-tray/build.sh
+open macos-tray/GeminiBridgeTray.app
+```
+
+### Windows（`windows-tray/`）
+
+```powershell
+Set-Location "$env:USERPROFILE\gemini-local-bridge"
+# 无黑框静默启动（或双击 windows-tray\start-tray.vbs）
+wscript.exe .\windows-tray\start-tray.vbs
+```
+
+### Linux（`linux-tray/`）
+
+```bash
+cd "$HOME/gemini-local-bridge"
+# 验证语法并启动（优先使用 AyatanaAppIndicator3 / AppIndicator3 / pystray，自动降级为 tkinter 悬浮窗）
+python3 -m py_compile linux-tray/gemini_bridge_tray.py
+python3 linux-tray/gemini_bridge_tray.py &
+
+# 可选：安装 ~/.local/share/applications/gemini-bridge-tray.desktop（附加 --autostart 启用登录自启）
+bash linux-tray/install-desktop.sh
+```
+
+---
+
 ## 常见问题排查（Agent 自检清单）
 
 | 现象 | 排查与处理 |

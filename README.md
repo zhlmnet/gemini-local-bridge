@@ -74,20 +74,42 @@ cargo build --release
 
 ---
 
-## 可选：macOS 顶部状态栏人工交接助手（`macos-tray/`）
+## 可选：三平台状态栏人工交接助手（macOS / Windows / Linux）
 
-如果你不想打开浏览器网页操作，可以编译运行零依赖原生 macOS 状态栏应用 `GeminiBridgeTray.app`（`LSUIElement` 驻留顶部菜单栏，不占 Dock）：
+如果你不想打开浏览器网页操作，可以按当前操作系统启动对应的轻量状态栏人工交接助手。三平台均读取 `~/.gemini-local-bridge/handoff.json`（Windows 为 `%USERPROFILE%\.gemini-local-bridge\handoff.json`，均支持 `GEMINI_LOCAL_BRIDGE_STATE_DIR` 覆盖），且严格遵守**完全人工触发、绝不自动回车**原则，并支持直接切换本机 `approval` / `auto` 策略模式：
+
+### macOS（`macos-tray/`）
+
+零依赖原生 AppKit 状态栏应用 `GeminiBridgeTray.app`（`LSUIElement` 驻留顶部菜单栏，不占 Dock）：
 
 ```bash
 bash macos-tray/build.sh
 open macos-tray/GeminiBridgeTray.app
 ```
 
-- 读取 `~/.gemini-local-bridge/handoff.json` 中当前待交接的任务单；
-- **完全人工触发、绝不自动回车**：
-  - 点击 **「唤起 Gemini.app → 新对话并粘贴」**：仅唤起窗口、`Cmd+N` 并粘贴草稿，由你本人检查后手动回车；
-  - 点击 **「唤起 Antigravity → 粘贴验收信息」**：仅切回窗口并粘贴验收提示，由你本人手动回车；
-  - 支持直接在状态栏切换本机 `approval` / `auto` 策略模式。
+### Windows（`windows-tray/`）
+
+零第三方依赖的 PowerShell + .NET WinForms 托盘助手（详见 [windows-tray/README.md](windows-tray/README.md)）：
+
+```powershell
+# 无黑框静默启动（或直接双击 windows-tray\start-tray.vbs）
+wscript.exe .\windows-tray\start-tray.vbs
+
+# 或通过 PowerShell 启动
+powershell.exe -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File .\windows-tray\GeminiBridgeTray.ps1
+```
+
+### Linux（`linux-tray/`）
+
+自动适配 `AyatanaAppIndicator3` / `AppIndicator3` / `pystray`，均不可用时降级为轻量 `tkinter` 悬浮窗口（详见 [linux-tray/README.md](linux-tray/README.md)）：
+
+```bash
+# 直接启动
+python3 linux-tray/gemini_bridge_tray.py
+
+# 可选：安装应用菜单快捷方式（附加 --autostart 可同时配置登录自启）
+bash linux-tray/install-desktop.sh
+```
 
 ---
 
