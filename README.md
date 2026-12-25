@@ -85,7 +85,7 @@ cargo build --release
 
 ### macOS（`macos-tray/`）
 
-零依赖原生 AppKit 状态栏应用 `GeminiBridgeTray.app`（`LSUIElement` 驻留顶部菜单栏，不占 Dock）：
+零依赖原生 AppKit 状态栏应用 `GeminiBridgeTray.app`（`LSUIElement` 驻留顶部菜单栏，不占 Dock），已内置 `gemini-local-bridge tunnel` 守护管理（`build.sh` 自动将 Rust 二进制打入 `.app` 内，启动即自动拉起 MCP 与 Cloudflare 隧道，退出自动清理；可选在 `~/.gemini-local-bridge/tunnel.json` 配置固定域名 `origin` 与 `tunnel_token`）：
 
 ```bash
 bash macos-tray/build.sh

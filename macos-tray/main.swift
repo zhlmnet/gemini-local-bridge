@@ -38,11 +38,26 @@ struct BridgeJobItem: Codable, Equatable {
     var elapsed_ms: Int64?
 }
 
+struct BridgeTunnelSummary: Codable {
+    var state: String?
+    var public_origin: String?
+    var mcp_url: String?
+    var last_error: String?
+}
+
 struct BridgeApiState: Codable {
     var config: BridgeConfigSummary?
     var approvals: [BridgeApprovalItem]?
     var jobs: [BridgeJobItem]?
+    var tunnel: BridgeTunnelSummary?
     var mcp_port: Int?
+}
+
+struct LocalTunnelSettings: Codable {
+    var auto_start: Bool?
+    var mcp_port: Int?
+    var origin: String?
+    var tunnel_token: String?
 }
 
 final class FloatingArrowPanel: NSPanel {
@@ -366,9 +381,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var urlSession: URLSession!
     private var isPollingState: Bool = false
     private var liveMode: String?
+    private var liveTunnel: BridgeTunnelSummary?
     private var pendingApprovals: [BridgeApprovalItem] = []
     private var runningJobs: [BridgeJobItem] = []
     private var dismissedApprovalIds = Set<String>()
+    private var managedBridgeProcess: Process?
 
     private var stateDir: URL {
         if let custom = ProcessInfo.processInfo.environment["GEMINI_LOCAL_BRIDGE_STATE_DIR"],
@@ -397,6 +414,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stateDir.appendingPathComponent("runtime.json")
     }
 
+    private var tunnelSettingsFile: URL {
+        stateDir.appendingPathComponent("tunnel.json")
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 1.0
@@ -411,6 +432,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
+        let tunnelCfg = loadTunnelSettings()
+        if tunnelCfg?.auto_start ?? true {
+            startManagedBridgeIfNeeded()
+        }
+
         handoffTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
             self?.pollHandoff()
         }
@@ -419,6 +445,112 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         pollHandoff()
         pollBridgeState()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopManagedBridge()
+    }
+
+    private func loadTunnelSettings() -> LocalTunnelSettings? {
+        guard let data = try? Data(contentsOf: tunnelSettingsFile) else { return nil }
+        return try? JSONDecoder().decode(LocalTunnelSettings.self, from: data)
+    }
+
+    private func resolveBridgeBinary() -> URL? {
+        let fm = FileManager.default
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/gemini-local-bridge")
+        if fm.isExecutableFile(atPath: bundled.path) {
+            return bundled
+        }
+        let repoBin = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("target/release/gemini-local-bridge")
+        if fm.isExecutableFile(atPath: repoBin.path) {
+            return repoBin
+        }
+        for candidate in ["/opt/homebrew/bin/gemini-local-bridge", "/usr/local/bin/gemini-local-bridge"] {
+            if fm.isExecutableFile(atPath: candidate) {
+                return URL(fileURLWithPath: candidate)
+            }
+        }
+        return nil
+    }
+
+    private func startManagedBridgeIfNeeded() {
+        if let proc = managedBridgeProcess, proc.isRunning {
+            return
+        }
+        let mcpPort = loadTunnelSettings()?.mcp_port ?? 47645
+        guard let healthUrl = URL(string: "http://127.0.0.1:\(mcpPort)/healthz") else {
+            startManagedBridge()
+            return
+        }
+        urlSession.dataTask(with: healthUrl) { [weak self] _, resp, _ in
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                self?.log("bridge already running on 127.0.0.1:\(mcpPort), reusing")
+                return
+            }
+            DispatchQueue.main.async {
+                self?.startManagedBridge()
+            }
+        }.resume()
+    }
+
+    private func startManagedBridge() {
+        stopManagedBridge()
+        guard let bin = resolveBridgeBinary() else {
+            log("gemini-local-bridge binary not found")
+            return
+        }
+        let settings = loadTunnelSettings()
+        let mcpPort = settings?.mcp_port ?? 47645
+        var args = ["tunnel", "--mcp-port", String(mcpPort)]
+        if let token = settings?.tunnel_token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let origin = settings?.origin, !origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(contentsOf: ["--tunnel-token", token, "--origin", origin])
+        }
+
+        let proc = Process()
+        proc.executableURL = bin
+        proc.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        let basePath = env["PATH"] ?? "/usr/bin:/bin"
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(basePath)"
+        proc.environment = env
+
+        let logUrl = URL(fileURLWithPath: "/tmp/gemini-bridge-service.log")
+        FileManager.default.createFile(atPath: logUrl.path, contents: nil)
+        if let fh = try? FileHandle(forWritingTo: logUrl) {
+            fh.seekToEndOfFile()
+            proc.standardOutput = fh
+            proc.standardError = fh
+        }
+
+        do {
+            try proc.run()
+            managedBridgeProcess = proc
+            log("started built-in gemini-local-bridge tunnel pid=\(proc.processIdentifier)")
+        } catch {
+            log("failed to start gemini-local-bridge: \(error)")
+        }
+    }
+
+    private func stopManagedBridge() {
+        guard let proc = managedBridgeProcess else { return }
+        if proc.isRunning {
+            proc.terminate()
+            let deadline = Date().addingTimeInterval(2.0)
+            while proc.isRunning && Date() < deadline {
+                usleep(50_000)
+            }
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+            log("stopped built-in gemini-local-bridge tunnel")
+        }
+        managedBridgeProcess = nil
     }
 
     private func discoverControlPort() -> Int {
@@ -571,6 +703,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let mode = decoded.config?.mode {
                     self.liveMode = mode
                 }
+                self.liveTunnel = decoded.tunnel
 
                 let pending = (decoded.approvals ?? []).filter { $0.status == "pending" }
                 let running = (decoded.jobs ?? []).filter { $0.status == "running" }
@@ -857,7 +990,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let quitItem = NSMenuItem(title: "退出 Gemini Bridge 助手", action: #selector(handleQuit), keyEquivalent: "q")
+        // Built-in tunnel status & controls
+        let tunnelRunning = (liveTunnel?.state == "running")
+        let tunnelStarting = (liveTunnel?.state == "starting")
+        let managedAlive = (managedBridgeProcess?.isRunning == true)
+        let tunnelStatusText: String
+        if tunnelRunning {
+            tunnelStatusText = "🟢 内置隧道运行中"
+        } else if tunnelStarting || managedAlive {
+            tunnelStatusText = "🟡 内置隧道启动中..."
+        } else {
+            tunnelStatusText = "⚪ 内置隧道未运行"
+        }
+        let tunnelHeader = NSMenuItem(title: tunnelStatusText, action: nil, keyEquivalent: "")
+        tunnelHeader.isEnabled = false
+        menu.addItem(tunnelHeader)
+
+        if let mcpUrl = liveTunnel?.mcp_url, !mcpUrl.isEmpty {
+            let copyMcp = NSMenuItem(title: "📋 复制 MCP HTTPS 地址", action: #selector(handleCopyMcpUrl), keyEquivalent: "c")
+            copyMcp.target = self
+            menu.addItem(copyMcp)
+        }
+
+        if managedAlive {
+            let restartTunnel = NSMenuItem(title: "🔄 重启内置隧道", action: #selector(handleRestartTunnel), keyEquivalent: "")
+            restartTunnel.target = self
+            menu.addItem(restartTunnel)
+
+            let stopTunnel = NSMenuItem(title: "⏹ 停止内置隧道", action: #selector(handleStopTunnel), keyEquivalent: "")
+            stopTunnel.target = self
+            menu.addItem(stopTunnel)
+        } else if !tunnelRunning {
+            let startTunnel = NSMenuItem(title: "🚀 启动内置隧道", action: #selector(handleStartTunnel), keyEquivalent: "")
+            startTunnel.target = self
+            menu.addItem(startTunnel)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        let quitItem = NSMenuItem(title: "退出 Gemini Bridge 助手（同时停止内置隧道）", action: #selector(handleQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
     }
@@ -1008,7 +1179,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setBridgeMode(next)
     }
 
+    @objc private func handleCopyMcpUrl() {
+        guard let url = liveTunnel?.mcp_url, !url.isEmpty else { return }
+        copyToClipboard(url)
+    }
+
+    @objc private func handleStartTunnel() {
+        startManagedBridge()
+    }
+
+    @objc private func handleRestartTunnel() {
+        startManagedBridge()
+    }
+
+    @objc private func handleStopTunnel() {
+        stopManagedBridge()
+        liveTunnel = nil
+    }
+
     @objc private func handleQuit() {
+        stopManagedBridge()
         NSApplication.shared.terminate(nil)
     }
 }

@@ -9,6 +9,13 @@ mkdir -p "$BIN_DIR"
 
 swiftc -O "$SCRIPT_DIR/main.swift" -framework AppKit -o "$BIN_DIR/GeminiBridgeTray"
 
+# Bundle the compiled Rust MCP & tunnel binary inside the .app so GeminiBridgeTray.app is self-contained
+RUST_BIN="$SCRIPT_DIR/../target/release/gemini-local-bridge"
+if [ -x "$RUST_BIN" ]; then
+  cp "$RUST_BIN" "$BIN_DIR/gemini-local-bridge"
+  chmod +x "$BIN_DIR/gemini-local-bridge"
+fi
+
 cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
