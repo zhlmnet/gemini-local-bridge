@@ -908,18 +908,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try? openProc.run()
             openProc.waitUntilExit()
 
-            // 2. Also activate via NSRunningApplication on main thread.
-            DispatchQueue.main.sync {
-                if let bid = bundleId,
-                   let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
-                    if #available(macOS 14.0, *) {
-                        NSApp.yieldActivation(to: app)
+            // 2. Also activate via NSRunningApplication on main thread and wait until frontmost.
+            var becameFrontmost = false
+            for attempt in 0..<20 {
+                let currentFront: String? = DispatchQueue.main.sync {
+                    if attempt == 0 || attempt == 5 {
+                        if let bid = bundleId,
+                           let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+                            if #available(macOS 14.0, *) {
+                                NSApp.yieldActivation(to: app)
+                            }
+                            app.activate(options: .activateAllWindows)
+                        }
                     }
-                    app.activate(options: .activateAllWindows)
+                    return NSWorkspace.shared.frontmostApplication?.bundleIdentifier
                 }
+                if let bid = bundleId, currentFront == bid {
+                    becameFrontmost = true
+                    break
+                }
+                usleep(100_000) // 100ms poll (up to 2.0s max)
             }
 
-            usleep(500_000) // 500ms for workspace/window focus settle
+            // Settle delay so Electron/SwiftUI composer restores keyboard focus after workspace switch.
+            usleep(becameFrontmost ? 300_000 : 500_000)
 
             // 3. Send Cmd+N (if newChat) and Cmd+V via CGEvent (NEVER Return/Enter).
             if newChat {
@@ -927,7 +939,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 usleep(550_000)     // 550ms for new chat composer
             }
             self.sendCmdKey(9)      // Cmd+V
-            self.log("sent CGEvent keys newChat=\(newChat) paste=true")
+            self.log("sent CGEvent keys newChat=\(newChat) paste=true frontmostConfirmed=\(becameFrontmost)")
         }
     }
 
@@ -983,7 +995,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hudPanel.orderOut(nil)
         markHandoffIdle()
         copyToClipboard(h.verify_prompt)
-        activateAndPaste(appPath: "/Applications/Antigravity.app", processName: "Antigravity", bundleId: nil, newChat: false)
+        activateAndPaste(appPath: "/Applications/Antigravity.app", processName: "Antigravity", bundleId: "com.google.antigravity", newChat: false)
     }
 
     @objc private func handleOpenTaskFile() {
