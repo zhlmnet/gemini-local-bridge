@@ -1065,8 +1065,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Find the bottom-most editable AXTextArea/AXTextField (the chat composer) in `pid`
+    /// and focus + click it so Electron/Chromium restores real DOM keyboard focus before Cmd+V.
+    private func focusBottomTextArea(pid: pid_t) -> Bool {
+        let appElem = AXUIElementCreateApplication(pid)
+        // Hint Electron/Chromium apps to expose their AX tree if not already active.
+        AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+        var windowRef: CFTypeRef?
+        var targetWin: AXUIElement?
+        if AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &windowRef) == .success,
+           let w = windowRef {
+            targetWin = (w as! AXUIElement)
+        } else if AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowRef) == .success,
+                  let wins = windowRef as? [AXUIElement], let first = wins.first {
+            targetWin = first
+        }
+        guard let rootWin = targetWin else { return false }
+
+        var bestElem: AXUIElement?
+        var bestRect = CGRect.zero
+        var visited = 0
+
+        func walk(_ elem: AXUIElement, _ depth: Int) {
+            if depth > 18 || visited > 1500 { return }
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef) == .success,
+               let role = roleRef as? String {
+                if role == (kAXTextAreaRole as String) || role == (kAXTextFieldRole as String) {
+                    var posRef: CFTypeRef?
+                    var sizeRef: CFTypeRef?
+                    var pos = CGPoint.zero
+                    var size = CGSize.zero
+                    if AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success,
+                       let pv = posRef, AXValueGetValue(pv as! AXValue, .cgPoint, &pos),
+                       AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                       let sv = sizeRef, AXValueGetValue(sv as! AXValue, .cgSize, &size) {
+                        if size.width >= 140 && size.height >= 20 {
+                            // Prefer the bottom-most wide text area (largest Y in AX coordinates)
+                            if bestElem == nil || pos.y > bestRect.origin.y {
+                                bestElem = elem
+                                bestRect = CGRect(origin: pos, size: size)
+                            }
+                        }
+                    }
+                }
+            }
+
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children {
+                    walk(child, depth + 1)
+                }
+            }
+        }
+
+        walk(rootWin, 0)
+
+        guard let target = bestElem else { return false }
+        AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+
+        // Click inside the composer (slightly left-of-center) to guarantee Electron DOM focus.
+        let clickPoint = CGPoint(
+            x: bestRect.origin.x + min(bestRect.width * 0.35, 160),
+            y: bestRect.origin.y + bestRect.height * 0.5
+        )
+        if let src = CGEventSource(stateID: .hidSystemState),
+           let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: clickPoint, mouseButton: .left),
+           let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: clickPoint, mouseButton: .left) {
+            down.post(tap: .cghidEventTap)
+            usleep(25_000)
+            up.post(tap: .cghidEventTap)
+        }
+        return true
+    }
+
     /// Reliably bring target app to foreground (compatible with AeroSpace/macOS spaces),
-    /// then send Cmd+N (if newChat) and Cmd+V. Strictly NEVER presses Return/Enter.
+    /// then focus composer & send Cmd+N (if newChat) and Cmd+V. Strictly NEVER presses Return/Enter.
     private func activateAndPaste(appPath: String, processName: String, bundleId: String?, newChat: Bool) {
         let trusted = isAccessibilityTrusted(prompt: false)
         log("activateAndPaste app=\(processName) newChat=\(newChat) axTrusted=\(trusted)")
@@ -1081,19 +1159,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             // 2. Also activate via NSRunningApplication on main thread and wait until frontmost.
             var becameFrontmost = false
+            var targetPid: pid_t?
             for attempt in 0..<20 {
-                let currentFront: String? = DispatchQueue.main.sync {
-                    if attempt == 0 || attempt == 5 {
-                        if let bid = bundleId,
-                           let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+                let (currentFront, pid): (String?, pid_t?) = DispatchQueue.main.sync {
+                    var foundPid: pid_t?
+                    if let bid = bundleId,
+                       let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+                        foundPid = app.processIdentifier
+                        if attempt == 0 || attempt == 5 {
                             if #available(macOS 14.0, *) {
                                 NSApp.yieldActivation(to: app)
                             }
                             app.activate(options: .activateAllWindows)
                         }
                     }
-                    return NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                    return (NSWorkspace.shared.frontmostApplication?.bundleIdentifier, foundPid)
                 }
+                if let p = pid { targetPid = p }
                 if let bid = bundleId, currentFront == bid {
                     becameFrontmost = true
                     break
@@ -1101,16 +1183,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 usleep(100_000) // 100ms poll (up to 2.0s max)
             }
 
-            // Settle delay so Electron/SwiftUI composer restores keyboard focus after workspace switch.
+            // Settle delay so Electron/SwiftUI composer restores window state after workspace switch.
             usleep(becameFrontmost ? 300_000 : 500_000)
 
-            // 3. Send Cmd+N (if newChat) and Cmd+V via CGEvent (NEVER Return/Enter).
+            // 3. When returning to an existing chat (e.g. Antigravity), explicitly focus its bottom composer.
+            var composerFocused = false
+            if !newChat, let pid = targetPid {
+                composerFocused = self.focusBottomTextArea(pid: pid)
+                if composerFocused {
+                    usleep(180_000)
+                }
+            }
+
+            // 4. Send Cmd+N (if newChat) and Cmd+V via CGEvent (NEVER Return/Enter).
             if newChat {
                 self.sendCmdKey(45) // Cmd+N
                 usleep(550_000)     // 550ms for new chat composer
             }
             self.sendCmdKey(9)      // Cmd+V
-            self.log("sent CGEvent keys newChat=\(newChat) paste=true frontmostConfirmed=\(becameFrontmost)")
+            self.log("sent CGEvent keys newChat=\(newChat) paste=true frontmostConfirmed=\(becameFrontmost) composerFocused=\(composerFocused)")
         }
     }
 
