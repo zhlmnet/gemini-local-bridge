@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Gemini Local Bridge - Windows System Tray Manual Handoff & Native Approval Helper.
@@ -30,7 +30,11 @@ function Get-StateDir {
 
 $script:LoopbackHost = '127.0.0.1'
 $script:StateDir = Get-StateDir
-$script:HandoffFile = Join-Path $script:StateDir 'handoff.json'
+$script:HandoffFile = if (-not [string]::IsNullOrWhiteSpace($env:GEMINI_BRIDGE_HANDOFF_FILE)) {
+    $env:GEMINI_BRIDGE_HANDOFF_FILE.Trim()
+} else {
+    Join-Path (Split-Path -Path $script:StateDir -Parent) '.gemini-bridge-handoff.json'
+}
 $script:ConfigFile = Join-Path $script:StateDir 'config.json'
 $script:RuntimeFile = Join-Path $script:StateDir 'runtime.json'
 $script:LastLoadedTimestamp = $null
@@ -41,6 +45,8 @@ $script:RunningJobs = @()
 $script:DismissedApprovalIds = @{}
 $script:ApprovalForm = $null
 $script:CurrentApprovalId = $null
+$script:HandoffForm = $null
+$script:LastShownHandoffKey = $null
 $script:WShell = New-Object -ComObject WScript.Shell
 
 # ---------------------------------------------------------------------------
@@ -203,16 +209,19 @@ function Copy-TextToClipboard {
     if ([string]::IsNullOrEmpty($Text)) {
         return $false
     }
-    try {
-        [System.Windows.Forms.Clipboard]::SetText($Text)
-        return $true
-    } catch {
+    for ($i = 0; $i -lt 5; $i++) {
         try {
-            Set-Clipboard -Value $Text
+            [System.Windows.Forms.Clipboard]::SetText($Text)
             return $true
         } catch {
-            return $false
+            Start-Sleep -Milliseconds 50
         }
+    }
+    try {
+        Set-Clipboard -Value $Text
+        return $true
+    } catch {
+        return $false
     }
 }
 
@@ -360,12 +369,9 @@ function Show-ApprovalDialog {
     $form.MaximizeBox = $false
     $form.MinimizeBox = $false
     $form.TopMost = $true
-    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $form.BackColor = [System.Drawing.Color]::FromArgb(24, 27, 34)
     $form.ForeColor = [System.Drawing.Color]::White
-
-    $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-    $form.Location = New-Object System.Drawing.Point(($wa.Right - $form.Width - 20), ($wa.Top + 20))
 
     $lblRisk = New-Object System.Windows.Forms.Label
     $lblRisk.Location = New-Object System.Drawing.Point(14, 12)
@@ -542,84 +548,277 @@ function Poll-BridgeState {
 # ---------------------------------------------------------------------------
 # Window Activation Helpers (NEVER sends Enter)
 # ---------------------------------------------------------------------------
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class BridgeWin32 {
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    public static bool ForceForeground(IntPtr targetHwnd) {
+        if (targetHwnd == IntPtr.Zero) return false;
+        if (IsIconic(targetHwnd)) {
+            ShowWindowAsync(targetHwnd, 9);
+            System.Threading.Thread.Sleep(120);
+        }
+        uint curThread = GetCurrentThreadId();
+        uint dummy;
+        uint targetThread = GetWindowThreadProcessId(targetHwnd, out dummy);
+
+        for (int attempt = 0; attempt < 6; attempt++) {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == targetHwnd) return true;
+            uint fgThread = (fg != IntPtr.Zero) ? GetWindowThreadProcessId(fg, out dummy) : 0;
+
+            if (fgThread != 0 && fgThread != curThread) AttachThreadInput(curThread, fgThread, true);
+            if (targetThread != 0 && targetThread != curThread) AttachThreadInput(curThread, targetThread, true);
+            try {
+                BringWindowToTop(targetHwnd);
+                SetForegroundWindow(targetHwnd);
+            } finally {
+                if (targetThread != 0 && targetThread != curThread) AttachThreadInput(curThread, targetThread, false);
+                if (fgThread != 0 && fgThread != curThread) AttachThreadInput(curThread, fgThread, false);
+            }
+            if (GetForegroundWindow() == targetHwnd) return true;
+            System.Threading.Thread.Sleep(80);
+        }
+        return GetForegroundWindow() == targetHwnd;
+    }
+
+    public static void SendCtrlV() {
+        keybd_event(0x11, 0, 0, UIntPtr.Zero); // Ctrl down
+        keybd_event(0x56, 0, 0, UIntPtr.Zero); // V down
+        System.Threading.Thread.Sleep(30);
+        keybd_event(0x56, 0, 2, UIntPtr.Zero); // V up
+        keybd_event(0x11, 0, 2, UIntPtr.Zero); // Ctrl up
+    }
+
+    public static void SendCtrlShiftO() {
+        keybd_event(0x11, 0, 0, UIntPtr.Zero); // Ctrl down
+        keybd_event(0x10, 0, 0, UIntPtr.Zero); // Shift down
+        keybd_event(0x4F, 0, 0, UIntPtr.Zero); // O down
+        System.Threading.Thread.Sleep(30);
+        keybd_event(0x4F, 0, 2, UIntPtr.Zero); // O up
+        keybd_event(0x10, 0, 2, UIntPtr.Zero); // Shift up
+        keybd_event(0x11, 0, 2, UIntPtr.Zero); // Ctrl up
+    }
+}
+"@ -ErrorAction SilentlyContinue
+
 function Invoke-ActivateWindowByKeyword {
-    param([string]$Keyword)
-    $matched = Get-Process | Where-Object {
-        $_.MainWindowHandle -ne [IntPtr]::Zero -and
-        -not [string]::IsNullOrWhiteSpace($_.MainWindowTitle) -and
-        $_.MainWindowTitle -like "*$Keyword*"
-    } | Select-Object -First 1
+    param(
+        [string]$Keyword,
+        [string]$ProcessName = '',
+        [string[]]$ExcludeProcessNames = @()
+    )
+    $procs = Get-Process | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }
+    $matched = $null
+    if (-not [string]::IsNullOrWhiteSpace($ProcessName)) {
+        $matched = $procs | Where-Object { $_.ProcessName -ieq $ProcessName } | Select-Object -First 1
+    }
+    if ($null -eq $matched) {
+        $matched = $procs | Where-Object {
+            -not [string]::IsNullOrWhiteSpace($_.MainWindowTitle) -and
+            $_.MainWindowTitle -like "*$Keyword*" -and
+            ($ExcludeProcessNames -notcontains $_.ProcessName)
+        } | Select-Object -First 1
+    }
 
     if ($null -ne $matched) {
         try {
-            if ($script:WShell.AppActivate($matched.Id)) {
+            $hwnd = $matched.MainWindowHandle
+            if ([BridgeWin32]::ForceForeground($hwnd)) {
                 return $true
+            }
+            if ($script:WShell.AppActivate($matched.Id)) {
+                Start-Sleep -Milliseconds 120
+                return ([BridgeWin32]::GetForegroundWindow() -eq $hwnd)
             }
         } catch {}
     }
 
-    try {
-        if ($script:WShell.AppActivate($Keyword)) {
-            return $true
-        }
-    } catch {}
-
     return $false
+}
+
+function Set-HandoffIdle {
+    $handoff = Get-Handoff
+    if ($null -eq $handoff) { return }
+    try {
+        if ($null -eq $handoff.PSObject.Properties['direction']) {
+            $handoff | Add-Member -NotePropertyName 'direction' -NotePropertyValue 'idle' -Force
+        } else {
+            $handoff.direction = 'idle'
+        }
+        $json = $handoff | ConvertTo-Json -Depth 10
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($script:HandoffFile, $json, $utf8NoBom)
+    } catch {}
+}
+
+function Hide-HandoffPopup {
+    if ($null -ne $script:HandoffForm -and -not $script:HandoffForm.IsDisposed) {
+        try {
+            $script:HandoffForm.Close()
+            $script:HandoffForm.Dispose()
+        } catch {}
+    }
+    $script:HandoffForm = $null
+}
+
+function Show-HandoffPopup {
+    param(
+        [string]$Label,
+        [string]$Subtitle,
+        [System.Drawing.Color]$AccentColor,
+        [scriptblock]$OnAction
+    )
+    Hide-HandoffPopup
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Size = New-Object System.Drawing.Size(420, 108)
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+    $form.TopMost = $true
+    $form.ShowInTaskbar = $false
+    $form.BackColor = [System.Drawing.Color]::FromArgb(26, 30, 38)
+    $form.Add_Paint({
+        param($s, $e)
+        $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(90, 255, 255, 255), 1.5)
+        $e.Graphics.DrawRectangle($pen, 1, 1, ($s.Width - 3), ($s.Height - 3))
+        $pen.Dispose()
+    })
+
+    $btnAction = New-Object System.Windows.Forms.Button
+    $btnAction.Text = $Label
+    $btnAction.Location = New-Object System.Drawing.Point(34, 14)
+    $btnAction.Size = New-Object System.Drawing.Size(352, 44)
+    $btnAction.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnAction.FlatAppearance.BorderSize = 0
+    $btnAction.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(42, 48, 60)
+    $btnAction.BackColor = [System.Drawing.Color]::FromArgb(26, 30, 38)
+    $btnAction.ForeColor = $AccentColor
+    $btnAction.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 14.5, [System.Drawing.FontStyle]::Bold)
+    $btnAction.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $btnAction.Add_Click({
+        & $OnAction
+    }.GetNewClosure())
+    $form.Controls.Add($btnAction)
+
+    $lblSub = New-Object System.Windows.Forms.Label
+    $lblSub.Text = $Subtitle
+    $lblSub.Location = New-Object System.Drawing.Point(18, 62)
+    $lblSub.Size = New-Object System.Drawing.Size(384, 36)
+    $lblSub.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+    $lblSub.AutoEllipsis = $true
+    $lblSub.ForeColor = [System.Drawing.Color]::FromArgb(190, 198, 210)
+    $lblSub.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+    $form.Controls.Add($lblSub)
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = '×'
+    $btnClose.Location = New-Object System.Drawing.Point(388, 8)
+    $btnClose.Size = New-Object System.Drawing.Size(24, 24)
+    $btnClose.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnClose.FlatAppearance.BorderSize = 0
+    $btnClose.BackColor = [System.Drawing.Color]::FromArgb(26, 30, 38)
+    $btnClose.ForeColor = [System.Drawing.Color]::FromArgb(170, 178, 190)
+    $btnClose.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+    $btnClose.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $btnClose.Add_Click({
+        Hide-HandoffPopup
+        Set-HandoffIdle
+    })
+    $form.Controls.Add($btnClose)
+
+    $script:HandoffForm = $form
+    $form.Show()
 }
 
 function Invoke-SendToGemini {
     $handoff = Get-Handoff
     if ($null -eq $handoff) {
+        Hide-HandoffPopup
         Show-TrayNotice -Title 'Gemini Bridge' -Message '当前暂无待交接任务。' -Icon ([System.Windows.Forms.ToolTipIcon]::Warning)
         return
     }
     $prompt = Get-OptionalProperty -Object $handoff -Name 'gemini_prompt'
     if ([string]::IsNullOrWhiteSpace($prompt)) {
+        Hide-HandoffPopup
         Show-TrayNotice -Title 'Gemini Bridge' -Message 'handoff.json 中缺少 gemini_prompt 字段。' -Icon ([System.Windows.Forms.ToolTipIcon]::Warning)
         return
     }
 
     $script:HasUnreadTask = $false
+    Set-HandoffIdle
     Update-TrayAppearance -Handoff $handoff
     [void](Copy-TextToClipboard -Text $prompt)
 
-    # Human-initiated draft helper ONLY: Ctrl+N and Ctrl+V, NEVER sends Enter.
-    if (Invoke-ActivateWindowByKeyword -Keyword 'Gemini') {
-        Start-Sleep -Milliseconds 350
-        $script:WShell.SendKeys('^n')
+    # Activate target BEFORE closing our foreground popup so Windows allows SetForegroundWindow.
+    $activated = Invoke-ActivateWindowByKeyword -Keyword 'Gemini' -ProcessName 'Gemini' -ExcludeProcessNames @('Antigravity', 'Code', 'Cursor', 'Windsurf', 'WindowsTerminal')
+    Hide-HandoffPopup
+    # Human-initiated draft helper ONLY: Ctrl+Shift+O / Ctrl+V, NEVER sends Enter.
+    if ($activated) {
+        Start-Sleep -Milliseconds 300
+        [BridgeWin32]::SendCtrlShiftO()
         Start-Sleep -Milliseconds 450
-        $script:WShell.SendKeys('^v')
+        [BridgeWin32]::SendCtrlV()
     } else {
-        Show-TrayNotice -Title '已复制到剪贴板' -Message '未找到标题包含 Gemini 的窗口。任务提示词已复制，请手动切到 Gemini 粘贴并回车。' -Icon ([System.Windows.Forms.ToolTipIcon]::Info)
+        Show-TrayNotice -Title '已复制到剪贴板' -Message '未能切到 Gemini 窗口。任务提示词已复制，请手动切到 Gemini 按 Ctrl+V 粘贴并回车。' -Icon ([System.Windows.Forms.ToolTipIcon]::Info)
     }
 }
 
 function Invoke-SendToAntigravity {
     $handoff = Get-Handoff
     if ($null -eq $handoff) {
+        Hide-HandoffPopup
         Show-TrayNotice -Title 'Gemini Bridge' -Message '当前暂无待交接任务。' -Icon ([System.Windows.Forms.ToolTipIcon]::Warning)
         return
     }
     $prompt = Get-OptionalProperty -Object $handoff -Name 'verify_prompt'
     if ([string]::IsNullOrWhiteSpace($prompt)) {
+        Hide-HandoffPopup
         Show-TrayNotice -Title 'Gemini Bridge' -Message 'handoff.json 中缺少 verify_prompt 字段。' -Icon ([System.Windows.Forms.ToolTipIcon]::Warning)
         return
     }
 
+    $script:HasUnreadTask = $false
+    Set-HandoffIdle
+    Update-TrayAppearance -Handoff $handoff
     [void](Copy-TextToClipboard -Text $prompt)
 
+    $activated = Invoke-ActivateWindowByKeyword -Keyword 'Antigravity' -ProcessName 'Antigravity'
+    Hide-HandoffPopup
     # Human-initiated draft helper ONLY: Ctrl+V only, NEVER sends Enter.
-    if (Invoke-ActivateWindowByKeyword -Keyword 'Antigravity') {
-        Start-Sleep -Milliseconds 350
-        $script:WShell.SendKeys('^v')
+    if ($activated) {
+        Start-Sleep -Milliseconds 300
+        [BridgeWin32]::SendCtrlV()
     } else {
-        Show-TrayNotice -Title '已复制到剪贴板' -Message '未找到标题包含 Antigravity 的窗口。验收提示词已复制，请手动切到 Antigravity 粘贴并回车。' -Icon ([System.Windows.Forms.ToolTipIcon]::Info)
+        Show-TrayNotice -Title '已复制到剪贴板' -Message '未能切到 Antigravity 窗口。验收提示词已复制，请手动切到 Antigravity 按 Ctrl+V 粘贴并回车。' -Icon ([System.Windows.Forms.ToolTipIcon]::Info)
     }
+}
+
+function Resolve-WindowsPath {
+    param([string]$PathText)
+    if ([string]::IsNullOrWhiteSpace($PathText)) { return $PathText }
+    if ($PathText -match '^/mnt/([a-zA-Z])/(.*)$') {
+        return ($Matches[1].ToUpper() + ':\' + ($Matches[2] -replace '/', '\'))
+    }
+    if ($PathText.StartsWith('/') -and ($script:StateDir -match '^(\\\\wsl(?:\.localhost|\$)\\[^\\]+)')) {
+        return ($Matches[1] + ($PathText -replace '/', '\'))
+    }
+    return $PathText
 }
 
 function Invoke-OpenTaskFile {
     $handoff = Get-Handoff
-    $taskFile = Get-OptionalProperty -Object $handoff -Name 'task_file'
+    $taskFile = Resolve-WindowsPath -PathText (Get-OptionalProperty -Object $handoff -Name 'task_file')
     if (-not [string]::IsNullOrWhiteSpace($taskFile) -and (Test-Path -LiteralPath $taskFile)) {
         Start-Process -FilePath $taskFile
     } else {
@@ -776,6 +975,7 @@ function Rebuild-ContextMenu {
         if ($null -ne $script:ApprovalForm -and -not $script:ApprovalForm.IsDisposed) {
             try { $script:ApprovalForm.Close() } catch {}
         }
+        Hide-HandoffPopup
         $script:NotifyIcon.Visible = $false
         $script:NotifyIcon.Dispose()
         [System.Windows.Forms.Application]::Exit()
@@ -794,18 +994,34 @@ function Test-NewHandoff {
     if ($null -eq $handoff) {
         return
     }
+    $dirRaw = Get-OptionalProperty -Object $handoff -Name 'direction'
+    $dir = if ([string]::IsNullOrWhiteSpace([string]$dirRaw)) { 'idle' } else { ([string]$dirRaw).Trim() }
     $updatedAt = Get-OptionalProperty -Object $handoff -Name 'updated_at'
-    $title = Get-OptionalProperty -Object $handoff -Name 'title'
-    $ts = if (-not [string]::IsNullOrWhiteSpace($updatedAt)) { [string]$updatedAt } else { [string]$title }
+    $title = [string](Get-OptionalProperty -Object $handoff -Name 'title')
+    $ts = if (-not [string]::IsNullOrWhiteSpace([string]$updatedAt)) { [string]$updatedAt } else { $title }
+
+    if ($dir -eq 'idle') {
+        Hide-HandoffPopup
+        return
+    }
 
     if ([string]::IsNullOrWhiteSpace($ts)) {
         return
     }
 
-    if ($null -eq $script:LastLoadedTimestamp -or $script:LastLoadedTimestamp -ne $ts) {
-        $script:LastLoadedTimestamp = $ts
-        $script:HasUnreadTask = $true
-        Update-TrayAppearance -Handoff $handoff
+    $key = "$dir|$ts"
+    if ($key -eq $script:LastShownHandoffKey) {
+        return
+    }
+    $script:LastShownHandoffKey = $key
+    $script:LastLoadedTimestamp = $ts
+    $script:HasUnreadTask = $true
+    Update-TrayAppearance -Handoff $handoff
+
+    if ($dir -eq 'to_gemini') {
+        Show-HandoffPopup -Label '《=  发给 Gemini' -Subtitle "$title（点击粘贴，手动回车）" -AccentColor ([System.Drawing.Color]::FromArgb(56, 189, 248)) -OnAction { Invoke-SendToGemini }
+    } elseif ($dir -eq 'to_antigravity') {
+        Show-HandoffPopup -Label '贴回 Antigravity  =》' -Subtitle "$title（点击粘贴验收，手动回车）" -AccentColor ([System.Drawing.Color]::FromArgb(74, 222, 128)) -OnAction { Invoke-SendToAntigravity }
     }
 }
 
